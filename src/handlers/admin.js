@@ -1678,7 +1678,7 @@ export async function executeAdminAction({request,env,sys,data,loadFullSettings=
           clearDashboardLatencyHistoryCache();
           scheduleLatencyTasksChanged(env, ctx);
         } catch (_) { return createBadRequestResponse('invalidLatencyTask'); }
-      }
+      } else if (notificationConfig) scheduleLatencyTasksChanged(env, ctx);
       // 上报开关/时段被覆盖后通知探针切换模式，与保存设置的行为保持一致。
       // 这里用原始输入判断，必须先确认 site 是对象：字符串用 in 会直接抛 TypeError。
       const importedSite = importSettings?.site;

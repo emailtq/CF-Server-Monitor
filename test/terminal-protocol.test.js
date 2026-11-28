@@ -42,6 +42,24 @@ const frames = [
   ['broker', { type: 'error', code: 'auth_expired' }]
 ];
 
+test('product terminal codec accepts exactly the frozen notifications for private directions', () => {
+  const { methods } = JSON.parse(readFileSync(new URL('./fixtures/monitor-protocol/extensions.json', import.meta.url)));
+  const terminal = methods.filter(method => method.name.startsWith('cf.terminal.'));
+  assert.equal(terminal.length, 14);
+  for (const method of terminal) for (const {raw, valid} of method.examples) for (const role of method.senderRoles) {
+    if (valid) assert.equal(parseTerminalControl(raw, role, 'cf.terminal.v1').type, method.legacyTerminalType, method.name);
+    else assert.throws(() => parseTerminalControl(raw, role, 'cf.terminal.v1'), RangeError, method.name);
+  }
+  const resize = terminal.find(method => method.name === 'cf.terminal.resize').examples[0].raw;
+  assert.equal(parseTerminalControl(resize, 'broker', 'cf.terminal.v1', 'agent').type, 'resize');
+  assert.throws(() => parseTerminalControl(resize, 'broker', 'cf.terminal.v1', 'browser'), RangeError);
+  assert.throws(() => parseTerminalControl(resize, 'browser', 'legacy'), RangeError);
+  assert.throws(() => parseTerminalControl('{"type":"ping"}', 'browser', 'cf.terminal.v1'), RangeError);
+  for (const raw of [resize.replace('"method":','"id":1,"method":'), resize.replace('"cols":','"cols":1,"cols":'), resize.replace('"cols":','"type":"resize","cols":'), resize + ' '.repeat(4096)]) {
+    assert.throws(() => parseTerminalControl(raw, 'browser', 'cf.terminal.v1'), RangeError);
+  }
+});
+
 test('terminal controls preserve the documented frames for their sender role', () => {
   for (const [role, frame] of frames) {
     assert.deepEqual(parseTerminalControl(JSON.stringify(frame), role), frame);

@@ -4,12 +4,17 @@ import WebSocket from 'ws';
 import { issueNodeToken } from '../../src/database/nodeCredentials.js';
 import { saveSiteOptions, clearSiteSettingsCache } from '../../src/utils/settings.js';
 
+export const sshPolicy = (enabled = true) => ({ schema:1, revision:1, timezone:'UTC', language:'en',
+  channels:[{ id:'channel', name:'Fixture', type:'telegram', enabled:true, config:{ chatId:'fixture' }, secrets:{ botToken:'fixture-token' }, template:'{{event}} {{message}} {{time}}' }],
+  rules:[{ id:'rule', name:'Success', type:'sshLogin', enabled, scope:{ mode:'selected', serverIds:['node-a'] }, targetIds:['channel'], options:{} }] });
+
 // Faults are below the production session/Worker boundary; all frames use actual ws networking.
 export async function createMonitorRuntimeFixture(t, options = {}) {
   const output = await build({stdin:{contents:runtimeSource,resolveDir:process.cwd(),sourcefile:'monitor-runtime-worker.mjs'},
     bundle:true,write:false,format:'esm',platform:'browser',external:['cloudflare:*']});
   const mf = new Miniflare({modules:true, script:output.outputFiles[0].text, compatibilityDate:'2024-12-01', compatibilityFlags:['nodejs_compat'],
     d1Databases:{DB:'monitor-session'}, durableObjects:{METRICS_BROADCASTER:{className:'TestMetricsBroadcaster', useSQLite:true}},
+    ...(options.outboundService ? {outboundService:options.outboundService} : {}),
     ...(options.persistencePath ? {resourcePersistencePath:options.persistencePath} : {})});
   const clients = [];
   const dispose = async () => {for (const ws of clients) ws.terminate(); await mf.dispose(); clearSiteSettingsCache();};
@@ -17,7 +22,7 @@ export async function createMonitorRuntimeFixture(t, options = {}) {
   const db = await mf.getD1Database('DB');
   const {initDatabase} = await import('../../src/database/schema.js?fixture=' + crypto.randomUUID());
   await initDatabase(db);
-  if (options.seed !== false) await saveSiteOptions(db, {jwt_secret:'s'.repeat(64), wss_report_enabled:'true', terminal_enabled:'false', is_public:'false',
+  if (options.seed !== false) await saveSiteOptions(db, {jwt_secret:'s'.repeat(64), wss_report_enabled:'true', terminal_enabled:'false', is_public:options.public ? 'true' : 'false',
     custom_ct:'',custom_cu:'',custom_cm:'',custom_bd:'',node_1:'',node_2:'',node_3:'',node_4:'',extra_ping_nodes:[]});
   const nodes = {};
   for (const [index, id] of ['node-a','node-b'].entries()) {
@@ -63,7 +68,7 @@ Object.defineProperty(performance,'now',{value:()=>fixedTick ?? runtimeTick()});
 
 export class TestMetricsBroadcaster extends MetricsBroadcaster {
   constructor(state,env) {
-    const fault = {}, counts = {puts:0,alarms:0,dbRowsWritten:0,dbRowsRead:0,dbCalls:0,gets:0,lists:0,deletes:0,alarmReads:0};
+    const fault = {}, sshBatches = new WeakSet(), counts = {puts:0,alarms:0,dbRowsWritten:0,dbRowsRead:0,dbCalls:0,gets:0,lists:0,deletes:0,alarmReads:0};
     const context = new Proxy(state,{get(target,key) {
       if (key === 'storage') return new Proxy(target.storage,{get(storage,op) {
         if (op === 'setAlarm' && fault.missingAlarm) return undefined;
@@ -84,6 +89,10 @@ export class TestMetricsBroadcaster extends MetricsBroadcaster {
     }});
     const db=new Proxy(env.DB,{get(target,key) {
       if (key==='batch') return async statements=>{
+        if (statements.some(s=>sshBatches.has(s))) {
+          if (fault.sshBatch) return target.batch([...statements, target.prepare("SELECT json('test_ssh_transaction_failure')")]);
+          if (fault.pauseSshBatch) {fault.pauseSshBatch=false;fault.paused=true;await new Promise(resolve=>fault.release=resolve);fault.paused=false;}
+        }
         const results=await target.batch(statements);
         counts.dbRowsWritten+=results.reduce((n,r)=>n+(r.meta?.rows_written || 0),0);
         counts.dbRowsRead+=results.reduce((n,r)=>n+(r.meta?.rows_read || 0),0);counts.dbCalls+=statements.length;
@@ -94,7 +103,9 @@ export class TestMetricsBroadcaster extends MetricsBroadcaster {
         if (fault.tasks && /latency_tasks/.test(sql)) throw Error('test tasks outage');
         if (fault.policy && /site_options/.test(sql)) throw Error('test policy outage');
         if (fault.telemetryRead && /monitor_telemetry_receipts/.test(sql)) throw Error('test D1 receipt unavailable');
+        if (fault.sshRead && sql.startsWith('SELECT sequence FROM ssh_event_cursors')) throw Error('test SSH cursor read outage');
         const statement=target.prepare(sql);
+        if(sql.includes('INSERT INTO ssh_event_sources')) return {bind(...args){const s=statement.bind(...args);sshBatches.add(s);return s;}};
         if(fault.pauseReset && sql.startsWith('SELECT reset_day FROM servers'))return new Proxy(statement,{get(s,operation){
           if(operation==='bind')return (...args)=>{const b=s.bind(...args);return {async first(){const row=await b.first();fault.pauseReset=false;fault.paused=true;await new Promise(r=>fault.release=r);fault.paused=false;return row;}};};
           return typeof s[operation]==='function'?s[operation].bind(s):s[operation];

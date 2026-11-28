@@ -3,7 +3,7 @@ import { enableTerminalNode, verifyTerminalNodeToken, revokeTerminalNode, termin
 import { issueNodeToken, readNodeToken, ensureNodeToken } from '../database/nodeCredentials.js';
 import { saveSiteOptions } from '../utils/settings.js';
 import { notifyNodeCredentialsInvalidated } from '../utils/nodeCredentialNotify.js';
-import { validateTerminalSize, TERMINAL_LIMITS } from '../shared/terminalProtocol.js';
+import { validateTerminalSize, TERMINAL_LIMITS, TERMINAL_WIRE } from '../shared/terminalProtocol.js';
 
 const ACTIONS = new Set(['terminal_read_install', 'terminal_enable_install', 'terminal_prepare_install', 'terminal_revoke_node', 'terminal_status', 'terminal_open', 'terminal_renew', 'terminal_close']);
 const isId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value);
@@ -138,8 +138,9 @@ export async function handleTerminalAdminAction({request, env, sys, data}) {
       authorizationKey:await terminalAuthorizationKey(settings), credentialVersion:node.credential_version,
       leaseUntil:Math.min(requestedAt + TERMINAL_LIMITS.authLeaseMs, owner.exp * 1000)};
     if (data.action === 'terminal_open') {
-      if (!isId(data.clientRequestId) || !validateTerminalSize(data.cols, data.rows)) return response('terminal_invalid_open', 400);
-      const result = await brokerRequest(env, 'open', context, {clientRequestId:data.clientRequestId, cols:data.cols, rows:data.rows});
+      if (!isId(data.clientRequestId) || !validateTerminalSize(data.cols, data.rows) ||
+          data.terminalWire !== undefined && data.terminalWire !== TERMINAL_WIRE) return response('terminal_invalid_open', 400);
+      const result = await brokerRequest(env, 'open', context, {clientRequestId:data.clientRequestId, cols:data.cols, rows:data.rows, terminalWire:data.terminalWire});
       if (!result.ok) return result;
       const session = await result.json();
       return Response.json({...session, browserPath:`/admin/api/terminal/${data.serverId}/${session.sessionId}/ws`});
@@ -174,13 +175,15 @@ export async function handleTerminalUpgrade(request, env, sys) {
         ownerExpiry:owner.exp, authorizationKey:await terminalAuthorizationKey(settings),
         validUntil:Math.min(requestedAt + TERMINAL_LIMITS.authLeaseMs, owner.exp * 1000), credentialVersion:node.credential_version});
     }
-    const serverId = request.headers.get('X-CFSM-Server-Id');
+    const wire = request.headers.get('X-CFSM-Terminal-Protocol');
+    if (wire !== null && (!control || wire !== TERMINAL_WIRE) || url.protocol !== 'https:' && wire === TERMINAL_WIRE) return response('terminal_agent_denied', 401);
+    const requestedId = request.headers.get('X-CFSM-Server-Id');
+    if (requestedId === null && wire !== TERMINAL_WIRE) return response('terminal_agent_denied', 401);
     const bearer = request.headers.get('Authorization')?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
-    const node = await verifyTerminalNodeToken(env.DB, serverId, bearer);
+    const node = await verifyTerminalNodeToken(env.DB, requestedId ?? undefined, bearer);
     if (!node) return response('terminal_agent_denied', 401);
-    const currentNode = await nodeAuthority(env, serverId);
-    if (!currentNode || currentNode.enabled !== 1 || currentNode.credential_version !== node.version) return response('terminal_agent_denied', 401);
-    const context = {serverId, credentialVersion:node.version, role:'agent', validUntil:requestedAt + TERMINAL_LIMITS.authLeaseMs};
+    const context = {serverId:node.serverId, credentialVersion:node.version, tokenVersion:node.tokenVersion,
+      role:'agent', validUntil:requestedAt + TERMINAL_LIMITS.authLeaseMs, ...(wire ? {wire} : {})};
     if (session) {
       context.sessionId = session[1];
       context.ticket = request.headers.get('X-CFSM-Terminal-Ticket');

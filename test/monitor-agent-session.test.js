@@ -36,9 +36,9 @@ test('real Worker native upgrade authenticates TLS/header/origin before global D
     report:rawExample('report'),rx:input(snapshot).latest.trafficReading.rx,ack:false,attachment:snapshot.attachments.find(a=>a.kind==='monitor-agent')}));
 });
 
-test('explicit standard-only capability intersection stays empty and SSH/terminal/unknown requests never echo payload', async t => {
+test('explicit standard-only capability intersection stays empty and terminal/unknown requests never echo payload', async t => {
   const h=await createMonitorRuntimeFixture(t),peer=await h.socket();assert.equal(peer.status,101);
-  send(peer,'cf.capabilities',{version:1,supports:[{method:'cf.ssh.events',version:1},{method:'cf.terminal.open',version:1}]},'caps');
+  send(peer,'cf.capabilities',{version:1,supports:[{method:'cf.terminal.open',version:1}]},'caps');
   await until(()=>frames(peer).some(frame=>frame.id==='caps'));
   assert.deepEqual(frames(peer).find(frame=>frame.id==='caps').result.accepted,[]);
   assert.equal(frames(peer).find(frame=>frame.id==='caps').result.fallbackPath,null);

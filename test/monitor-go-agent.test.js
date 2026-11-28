@@ -2,19 +2,20 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, rm, readdir } from 'node:fs/promises';
 import { tmpdir, homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { resolve, join, dirname, basename } from 'node:path';
 import https from 'node:https';
 import net from 'node:net';
 import WebSocket, { WebSocketServer } from 'ws';
-import { createMonitorRuntimeFixture } from './fixtures/monitor-runtime.mjs';
+import { createMonitorRuntimeFixture, sshPolicy } from './fixtures/monitor-runtime.mjs';
 import { readMonitorTelemetry } from '../src/database/monitorTelemetry.js';
 import { prepareMonitorReporting } from '../src/services/monitorReporting.js';
 import { parseMonitorBatch } from '../src/shared/monitorTelemetry.js';
 import { monitorReceiptText } from '../src/shared/monitorTelemetry.js';
 import { changeLatencyTasks } from '../src/database/latencyTasks.js';
+import { saveNotificationConfig } from '../src/database/notifications.js';
 import { readMonitorRecoverySnapshot, assertOriginalMonitorFacts } from './helpers/monitorRecovery.js';
 
 const agent = resolve(process.env.CFSM_MONITOR_AGENT_ROOT || '../cfsm-agent');
@@ -33,8 +34,8 @@ async function waitFor(predicate, description) {
   throw new Error(`Timed out: ${description}`);
 }
 
-test('actual Go Execute/manual and Run/config → TLS Bearer101 → current Worker index/global DO/native collector/real TCP tasks',
-  {timeout:300000, skip:!existsSync(go)||!existsSync(agent) ? 'requires adjacent Agent and Go1.27.3 toolchain; set CFSM_MONITOR_GO/AGENT_ROOT' : false}, async t => {
+test('actual Go Execute/Run → TLS Bearer → current Worker/DO: monitoring, probes and native SSH receipts',
+  {timeout:360000, skip:!existsSync(go)||!existsSync(agent) ? 'requires adjacent Agent and Go1.27.3 toolchain; set CFSM_MONITOR_GO/AGENT_ROOT' : false}, async t => {
   const dir = await mkdtemp(join(tmpdir(),'cfsm-monitor-go-'));
   const stateName=`.cfsm-s3-monitor-${process.pid}-${randomUUID()}`;
   const stateParent=join(homedir(),stateName);
@@ -51,15 +52,19 @@ test('actual Go Execute/manual and Run/config → TLS Bearer101 → current Work
   const listener=net.createServer(socket=>socket.destroy());await new Promise(resolve=>listener.listen(0,'127.0.0.1',resolve));
   t.after(()=>listener.close());
   const refused=net.createServer();await new Promise(r=>refused.listen(0,'127.0.0.1',r));const refusedPort=refused.address().port;await new Promise(r=>refused.close(r));
-  for(const kind of ['manual','run','standard']) {
+  for(const kind of ['manual','run','standard','ssh']) {
     if(process.env.CFSM_MONITOR_GO_KINDS && !process.env.CFSM_MONITOR_GO_KINDS.split(',').includes(kind)) continue;
+    if(kind==='ssh' && process.platform==='linux') continue; // Do not open the machine's journal or auth log.
+    const isSSH=kind==='ssh', sends=[];
+    const outboundService=async request=>{sends.push(await request.json());return Response.json({ok:true});};
     const persistencePath=join(dir,'d1-'+kind);
-    let h=await createMonitorRuntimeFixture(null,{persistencePath});
+    let h=await createMonitorRuntimeFixture(null,{persistencePath,...(isSSH?{outboundService}:{})});
+    if(isSSH) await h.db.prepare("INSERT INTO settings(key,value) VALUES('notification_config',?)").bind(JSON.stringify(sshPolicy())).run();
     await h.db.prepare("UPDATE servers SET report_interval=30 WHERE id='node-a'").run();
     if(kind!=='standard') await h.db.batch([prepareMonitorReporting(h.db,'node-a',{collect_interval:2,report_interval:30,wss_report_interval:2,reset_day:1,connection_mode:'auto'},'')]);
     for(const [name,port] of [['actual success',listener.address().port],['actual refused timeout sentinel',refusedPort]]) await changeLatencyTasks(h.db,{},'save',{name,target:`127.0.0.1:${port}`,interval:5,auto_join:false,nodes:['node-a']});
     const inbound=[],outbound=[],requests=[],upstreams=[],clients=[],http=[];
-    let dropACK=kind==='manual',httpFail=kind==='manual',blockUpgrade=false;
+    let dropACK=kind==='manual', dropSSH=isSSH, lostSSH=null, httpFail=kind==='manual',blockUpgrade=false;
     const relay=https.createServer({cert,key},async(req,res)=>{
       requests.push(req.url);
       if(req.url!=='/api/agent/cf-report'){res.writeHead(404);res.end();return;}
@@ -99,6 +104,7 @@ test('actual Go Execute/manual and Run/config → TLS Bearer101 → current Work
           upstream.on('message',(raw,binary)=>{
             if(!binary)outbound.push(raw.toString());
             if(dropACK&&!binary&&JSON.parse(raw).result?.durableThrough){dropACK=false;blockUpgrade=true;client.terminate();upstream.terminate();return;}
+            if(dropSSH&&!binary&&JSON.parse(raw).result?.sequence===1){lostSSH=JSON.parse(raw);dropSSH=false;blockUpgrade=true;client.terminate();upstream.terminate();return;}
             client.send(raw,{binary});
           });
           client.on('close',()=>upstream.close());upstream.on('close',()=>client.close());client.on('error',()=>upstream.terminate());
@@ -107,11 +113,47 @@ test('actual Go Execute/manual and Run/config → TLS Bearer101 → current Work
     });
     await new Promise(r=>relay.listen(0,'127.0.0.1',r));
     const stop=join(dir,`stop-${kind}`),state=join(stateParent,kind);
-    const startChild=()=>run(binary,['-test.run=^TestMonitorWorkerEntryPoint$','-test.v'],{env:{...env,GODEBUG:'x509usefallbackroots=1',CFSM_REPORT_TEST_ROOT:join(dir,'root.pem'),CFSM_MONITOR_WORKER_URL:`https://127.0.0.1:${relay.address().port}`,CFSM_MONITOR_WORKER_TOKEN:h.nodes['node-a'].token,CFSM_MONITOR_RUN_KIND:kind==='run'?'run':'manual',CFSM_MONITOR_WORKER_STATE:state,CFSM_MONITOR_STOP:stop}});
+    const startChild=()=>run(binary,['-test.run=^TestMonitorWorkerEntryPoint$','-test.v'],{env:{...env,GODEBUG:'x509usefallbackroots=1',CFSM_REPORT_TEST_ROOT:join(dir,'root.pem'),CFSM_MONITOR_WORKER_URL:`https://127.0.0.1:${relay.address().port}`,CFSM_MONITOR_WORKER_TOKEN:h.nodes['node-a'].token,CFSM_MONITOR_RUN_KIND:kind,CFSM_MONITOR_WORKER_STATE:state,CFSM_MONITOR_STOP:stop}});
     let child=startChild();
     const queue=async()=>JSON.parse(await readFile(join(state,'monitor-queue.json'),'utf8')).Scopes.map(({Scope,...s})=>({...s,origin:Scope.Origin,node:Scope.Node}));
     let recovery=null;
     try {
+      if(isSSH) {
+        await waitFor(()=>lostSSH,'actual Go SSH reaches Worker/D1, ACK discarded by TLS relay');
+        await waitFor(async()=> (await h.db.prepare('SELECT state FROM login_event_deliveries').first())?.state==='sent','fake channel once');
+        const names=(await readdir(state)).filter(name=>/^monitor-ssh-[a-f0-9]{64}\.json$/.test(name));
+        assert.equal(names.length,1);
+        const sshQueue=async()=>JSON.parse(await readFile(join(state,names[0]),'utf8'));
+        const retained=await sshQueue();
+        assert.equal(retained.events.length,1);
+        assert.deepEqual(lostSSH.result,{version:1,stream:retained.stream,sequence:1});
+        assert.equal((await h.db.prepare('SELECT sequence FROM ssh_event_cursors').first()).sequence,1);
+        child.child.kill();await child.done;
+        const nodes=h.nodes;await h.dispose();h=await createMonitorRuntimeFixture(null,{persistencePath,seed:false,nodes,outboundService});
+        assert.equal((await h.db.prepare('SELECT sequence FROM ssh_event_cursors').first()).sequence,1);
+        blockUpgrade=false;child=startChild();
+        await waitFor(async()=> (await sshQueue()).events.length===0,'bound SSH ACK clears restarted Go process private queue');
+        const offers=inbound.map(JSON.parse).filter(f=>f.method==='cf.ssh.events' && f.params.events.length);
+        assert.equal(offers.length,2);assert.notEqual(offers[0].id,offers[1].id);
+        assert.deepEqual(offers[1].params.events,offers[0].params.events);
+        assert.equal(offers[1].params.stream,offers[0].params.stream);
+        await waitFor(async()=> (await h.db.prepare('SELECT state FROM ssh_event_sources').first())?.state==='unsupported','actual non-Linux source reports unsupported');
+        assert.equal((await h.db.prepare('SELECT COUNT(*) n FROM login_events').first()).n,1);
+        assert.equal((await h.db.prepare('SELECT COUNT(*) n FROM login_event_deliveries').first()).n,1);
+        assert.equal(sends.length,1);
+        const {sources}=await (await import('../src/database/loginEvents.js')).loginEventDiagnostics(h.db);
+        assert.doesNotMatch(JSON.stringify(sources),/fixture-user|192\.0\.2\.8/);
+        assert.ok(!requests.includes('/update'));
+        const {channels,rules}=sshPolicy(false);
+        await saveNotificationConfig(h.db,{expectedRevision:1,channels,rules});
+        await h.control('config');
+        await waitFor(async()=> (await h.db.prepare('SELECT state FROM ssh_event_sources').first())?.state==='disabled','revoked rule stops SSH collection and Go reports disabled');
+        assert.equal((await queue())[0].Reporting.persistent.sshLoginEnabled,false);
+        assert.equal(sends.length,1);
+        await writeFile(stop,'observed');const result=await child.done;assert.equal(result.code,0,result.output);
+        t.diagnostic('SSH: fixture collector → private Go queue → TLS Worker/DO/D1 → lost ACK → same DB + restarted Agent → one durable event and one fake delivery; Windows unsupported → disabled after policy revoke');
+        continue;
+      }
       if(kind==='manual') {
         await waitFor(()=>http.some(r=>r.status===500),'lost WS ACK → actual HTTP500');
         const retained=await queue();assert.equal(retained[0].Through,0);assert.equal(retained[0].Batches.length,1);
@@ -166,7 +208,7 @@ test('actual Go Execute/manual and Run/config → TLS Bearer101 → current Work
       const q=await queue(),receipts=(await h.db.prepare('SELECT stream,sequence,params,ack,parts FROM monitor_telemetry_receipts ORDER BY sequence').all()).results;
       if(kind==='standard'){assert.deepEqual(caps.accepted,[]);assert.equal(caps.fallbackPath,null);assert.equal(receipts.length,0);assert.equal(core.source,'standard');}
       else {
-        assert.deepEqual(caps.accepted.map(c=>c.method),['cf.report.batch','cf.reporting.configure','cf.ping.tasks']);assert.equal(caps.fallbackPath,'/api/agent/cf-report');
+        assert.deepEqual(caps.accepted.map(c=>c.method),['cf.report.batch','cf.reporting.configure','cf.ping.tasks','cf.ssh.events']);assert.equal(caps.fallbackPath,'/api/agent/cf-report');
         const originalParams=await Promise.all(receipts.map(r=>monitorReceiptText(r.params)));
         const samples=originalParams.flatMap(r=>JSON.parse(r).samples),probes=originalParams.flatMap(r=>JSON.parse(r).probes);
         const transitionProbes=core.probeSeries.flatMap(p=>p.samples).filter(p=>p.source==='standard').length;

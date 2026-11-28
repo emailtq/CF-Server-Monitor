@@ -90,11 +90,12 @@ export async function terminalAuthorizationKey(settings) {
 
 // Recheck outside the broker metadata queue; dashboard caches are never authority.
 export async function verifyTerminalAuthority(db, context, now = Date.now()) {
-  const row = await db.prepare(`SELECT settings.value, s.terminal_local_enabled, n.enabled, n.credential_version, a.expires_at, a.revoked_at
+  const row = await db.prepare(`SELECT settings.value, s.terminal_local_enabled, n.enabled, n.credential_version, n.token_version, a.expires_at, a.revoked_at
     FROM settings JOIN servers s ON s.id = ? JOIN terminal_nodes n ON n.server_id = s.id
     LEFT JOIN terminal_auth_sessions a ON a.jti = ? WHERE settings.key = 'site_options'`)
     .bind(context.serverId, context.owner || '').first();
-  if (!row || row.enabled !== 1 || row.terminal_local_enabled === 0 || row.credential_version !== context.credentialVersion) return false;
+  if (!row || row.enabled !== 1 || row.terminal_local_enabled === 0 || row.credential_version !== context.credentialVersion ||
+      context.tokenVersion !== undefined && row.token_version !== context.tokenVersion) return false;
   const settings = JSON.parse(row.value);
   if (!settings || ![true, 'true'].includes(settings.terminal_enabled)) return false;
   if (context.owner && (row.revoked_at !== null || row.expires_at !== context.ownerExpiry ||
@@ -109,12 +110,11 @@ export async function cleanupTerminalRecords(db, now = Date.now()) {
 }
 
 export async function verifyTerminalNodeToken(db, serverId, token) {
-  if (!isId(serverId)) return null;
   const credential = await verifyNodeToken(db, token, serverId);
   if (!credential) return null;
-  const row = await db.prepare('SELECT enabled, credential_version FROM terminal_nodes WHERE server_id = ?').bind(serverId).first();
-  if (!row || row.enabled !== 1 || row.credential_version !== credential.version) return null;
-  return {serverId, version:credential.version};
+  const row = await db.prepare('SELECT enabled, credential_version, token_version FROM terminal_nodes WHERE server_id = ?').bind(credential.serverId).first();
+  if (!row || row.enabled !== 1 || row.credential_version !== credential.version || row.token_version !== credential.tokenVersion) return null;
+  return credential;
 }
 
 export async function enableTerminalNode(db, serverId, version, now = Date.now()) {

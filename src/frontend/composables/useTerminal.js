@@ -2,7 +2,7 @@ import { ref } from 'vue'
 import { adminApi, getTerminalBase, getTerminalSocketUrl } from '../utils/api.js'
 import { copyTextToClipboard } from '../utils/clipboard.js'
 import { terminalWebUrl, downloadTerminalScreen } from '../utils/terminalOutput.js'
-import { TERMINAL_LIMITS, parseTerminalControl, validateTerminalSize, validateTerminalDataFrame } from '../../shared/terminalProtocol.js'
+import { TERMINAL_LIMITS, TERMINAL_WIRE, encodeTerminalControl, parseTerminalControl, validateTerminalSize, validateTerminalDataFrame } from '../../shared/terminalProtocol.js'
 
 const BATCH_MS = 16
 const TRANSPORT_BYTES = 65536
@@ -38,6 +38,7 @@ export function useTerminal({ serverId, apiIndex = 0 }) {
   let drainUntil = 0
   let disposed = false
   let ws = null
+  let wire
   let screen = null
   let fit = null
   let observer = null
@@ -134,6 +135,7 @@ export function useTerminal({ serverId, apiIndex = 0 }) {
     for (const subscription of subscriptions.splice(0)) subscription.dispose()
     const socket = ws
     ws = null
+    wire = undefined
     try { socket?.close(1000, 'terminal closed') } catch (_) {}
     input = null
     pendingInput = 0
@@ -161,7 +163,8 @@ export function useTerminal({ serverId, apiIndex = 0 }) {
 
   const control = frame => {
     if (!ws || ws.readyState !== 1) return false
-    const text = JSON.stringify(frame)
+    let text
+    try { text = encodeTerminalControl(frame, wire) } catch (_) { fail('terminal_protocol_error'); return false }
     if (encoder.encode(text).byteLength > TERMINAL_LIMITS.controlFrameBytes || ws.bufferedAmount > TRANSPORT_BYTES) {
       fail('terminal_transport_stalled')
       return false
@@ -578,9 +581,11 @@ export function useTerminal({ serverId, apiIndex = 0 }) {
         if (!timers.has('resize')) later('resize', fitScreen, BATCH_MS)
       })
       observer.observe(container)
-      const session = await request('terminal_open', { clientRequestId: crypto.randomUUID(), cols: screen.cols, rows: screen.rows })
+      const session = await request('terminal_open', { clientRequestId: crypto.randomUUID(), cols: screen.cols, rows: screen.rows, terminalWire: TERMINAL_WIRE })
       if (current !== epoch) { notifyClose(session?.sessionId); return false }
       sessionId.value = session?.sessionId || ''
+      wire = session?.terminalWire
+      if (wire !== undefined && wire !== TERMINAL_WIRE) throw new Error('terminal_protocol_error')
       ws = new WebSocket(getTerminalSocketUrl(serverId, sessionId.value, session?.browserPath, apiIndex))
       ws.binaryType = 'arraybuffer'
       const socket = ws
@@ -592,13 +597,13 @@ export function useTerminal({ serverId, apiIndex = 0 }) {
         lastMessage = Date.now()
         later('heartbeat', heartbeat, 30000)
       })
-      let started = false
+      let started = wire === TERMINAL_WIRE
       socket.addEventListener('message', event => {
         if (current !== epoch) return
         lastMessage = Date.now()
         try {
           if (typeof event.data === 'string') {
-            const frame = parseTerminalControl(event.data, 'broker')
+            const frame = parseTerminalControl(event.data, 'broker', wire, 'browser')
             if (frame.type === 'start') {
               if (started || status.value !== 'starting') throw new Error('terminal_protocol_error')
               started = true

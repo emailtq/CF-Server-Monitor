@@ -89,7 +89,7 @@ test('node credentials never persist plaintext and cannot authorize another node
     updated_at: 2000
   });
   assert.equal(JSON.stringify(row).includes(issued.token), false);
-  assert.deepEqual(await verifyTerminalNodeToken(db, 'node-a', issued.token), { serverId: 'node-a', version: 1 });
+  assert.deepEqual(await verifyTerminalNodeToken(db, 'node-a', issued.token), { serverId: 'node-a', version: 1, tokenVersion: 1 });
   assert.equal(await verifyTerminalNodeToken(db, 'node-b', issued.token), null);
   assert.equal(await verifyTerminalNodeToken(db, 'missing-node', issued.token), null);
   for (const token of [env.API_SECRET, '', null, issued.token.toUpperCase(), 'x'.repeat(64)]) {
@@ -105,7 +105,7 @@ test('rotation versions are atomic and revoked node credentials stay unusable', 
   assert.deepEqual(rotated.map(row => row.tokenVersion).sort(), [2, 3]);
   assert.equal(await verifyTerminalNodeToken(db, 'node-rotate', first.token), null);
   const latest = rotated.find(row => row.version === 3);
-  assert.deepEqual(await verifyTerminalNodeToken(db, 'node-rotate', latest.token), { serverId: 'node-rotate', version: 3 });
+  assert.deepEqual(await verifyTerminalNodeToken(db, 'node-rotate', latest.token), { serverId: 'node-rotate', version: 3, tokenVersion: 3 });
   await revokeTerminalNode(db, 'node-rotate', 5000);
   const revoked = await db.prepare("SELECT * FROM terminal_nodes WHERE server_id = 'node-rotate'").first();
   await revokeTerminalNode(db, 'node-rotate', 6000);
@@ -218,7 +218,7 @@ test('terminal validation uses only indexed authority queries and ordinary auth 
   };
   assert.equal(await checkAuth(requestWithToken(token), { ...env, DB: observedDb }, sys), true);
   assert.equal(queries.length, 0);
-  assert.deepEqual(await verifyTerminalNodeToken(observedDb, 'node-query', issued.token), { serverId: 'node-query', version: 1 });
+  assert.deepEqual(await verifyTerminalNodeToken(observedDb, 'node-query', issued.token), { serverId: 'node-query', version: 1, tokenVersion: 1 });
   assert.equal(queries.length, 2, 'canonical token validation and terminal permission each read authority without schema creation');
   const nodePlan = await db.prepare(`EXPLAIN QUERY PLAN ${queries[0]}`).bind('a'.repeat(64), 'node-query', 'node-query').all();
   assert.match(nodePlan.results.map(row => row.detail).join('\n'), /SEARCH n USING INDEX terminal_nodes_token_hash_unique \(token_hash=\?\)/);

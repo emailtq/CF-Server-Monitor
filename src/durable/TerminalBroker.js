@@ -1,4 +1,4 @@
-import { TERMINAL_LIMITS, parseTerminalControl, validateTerminalDataFrame, validateTerminalSize } from '../shared/terminalProtocol.js';
+import { TERMINAL_LIMITS, TERMINAL_WIRE, encodeTerminalControl, parseTerminalControl, validateTerminalDataFrame, validateTerminalSize } from '../shared/terminalProtocol.js';
 import { generateRandomSecret } from '../utils/settings.js';
 import { writeTerminalAudit, verifyTerminalAuthority, revokeTerminalNode } from '../database/terminal.js';
 import { captureLoginEvent, queueLoginEvent, scheduleLoginDelivery } from '../services/loginEvents.js';
@@ -7,6 +7,8 @@ const isId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test
 const LOGIN_SUCCESS_PREFIX = 'login-success:';
 const denied = (code, status = 409) => Response.json({error:code, code:status}, {status});
 const emptyMetadata = () => ({serverId:null, generation:0, credentialVersion:0, sessions:[], closed:[]});
+const sendControl = (ws, frame) => ws.send(encodeTerminalControl(frame, ws.deserializeAttachment()?.wire));
+const sessionResponse = s => Response.json({sessionId:s.id, leaseUntil:s.leaseUntil, terminalWire:s.browserWire});
 const validFlow = a => ['forwarded','acked','progressAt'].every(key => Number.isSafeInteger(a[key]) && a[key] >= 0) &&
   a.acked <= a.forwarded && a.forwarded - a.acked <= TERMINAL_LIMITS.creditBytes &&
   (a.role !== 'browser' || (Number.isSafeInteger(a.lastUserActivity) && a.lastUserActivity >= 0));
@@ -24,7 +26,6 @@ export class TerminalBroker {
     this.disables = new Map();
     this.mustClose = new Set();
     this.tail = Promise.resolve();
-    state.setWebSocketAutoResponse(new WebSocketRequestResponsePair('{"type":"ping"}', '{"type":"pong"}'));
     this.ready = state.blockConcurrencyWhile(async () => {
       this.meta = await state.storage.get('terminal') || emptyMetadata();
       this.alarmAt = await state.storage.getAlarm();
@@ -75,7 +76,8 @@ export class TerminalBroker {
       const s = this.meta.sessions.find(s => s.id === a?.sessionId);
       const current = a?.serverId === this.meta.serverId && a.generation === this.meta.generation &&
         a.credentialVersion === this.meta.credentialVersion && (a.role === 'agent-control' ||
-          (['browser','agent'].includes(a.role) && s && s[a.role] === a.connectionId && s.owner === a.owner && validFlow(a)));
+          (['browser','agent'].includes(a.role) && s && s[a.role] === a.connectionId && s.owner === a.owner &&
+            s[`${a.role}Wire`] === a.wire && validFlow(a)));
       if (current && ws.readyState === 1) this.peers.set(a.connectionId, ws);
       else { try { ws.close(1000, reason); } catch (_) {} }
     }
@@ -93,7 +95,7 @@ export class TerminalBroker {
           if (ws) { try { ws.close(1000, 'storage_error'); } catch (_) {} this.peers.delete(s[role]); }
         }
         this.meta.sessions = this.meta.sessions.filter(s => !lost.includes(s));
-        this.meta.closed = [...this.meta.closed, ...lost.map(s => ({id:s.id, clientRequestId:s.clientRequestId, owner:s.owner, cols:s.cols, rows:s.rows}))].slice(-32);
+        this.meta.closed = [...this.meta.closed, ...lost.map(s => ({id:s.id, clientRequestId:s.clientRequestId, owner:s.owner, cols:s.cols, rows:s.rows, browserWire:s.browserWire}))].slice(-32);
         await this.state.storage.put('terminal', this.meta);
       }
       await this.scheduleAlarm();
@@ -181,6 +183,9 @@ export class TerminalBroker {
     const connectionId = crypto.randomUUID();
     const attachment = {connectionId, serverId:this.meta.serverId, role, generation:this.meta.generation,
       credentialVersion:context.credentialVersion, sessionId:session?.id || null, owner:session?.owner || null};
+    const wire = session ? session[`${role}Wire`] : context.wire;
+    if (wire) attachment.wire = wire;
+    if (!session) Object.assign(attachment, {tokenVersion:context.tokenVersion, validUntil:context.validUntil});
     if (session) Object.assign(attachment, {forwarded:0, acked:0, progressAt:Date.now(),
       ...(role === 'browser' ? {lastUserActivity:session.createdAt} : {})});
     effects.push(() => {
@@ -229,14 +234,17 @@ export class TerminalBroker {
       return Response.json({closed:closed !== null});
     }
     if (!Number.isSafeInteger(context.credentialVersion) || context.credentialVersion < 1) return denied('terminal_version_denied', 403);
+    const session = this.meta.sessions.find(s => s.id === context.sessionId);
     if (operation !== 'close') {
       const validUntil = context.leaseUntil ?? context.validUntil;
+      const authority = operation === 'renew' && session ? {...context, tokenVersion:session.tokenVersion} : context;
       if (!Number.isSafeInteger(validUntil) || validUntil <= Date.now() ||
           validUntil > Date.now() + TERMINAL_LIMITS.authLeaseMs ||
-          !await verifyTerminalAuthority(this.env.DB, context) || validUntil <= Date.now()) return denied('terminal_authority_denied', 403);
+          !await verifyTerminalAuthority(this.env.DB, authority) || validUntil <= Date.now()) return denied('terminal_authority_denied', 403);
     }
     if (operation === 'control') {
       if (request.headers.get('Upgrade') !== 'websocket') return denied('terminal_upgrade_required', 426);
+      if (context.wire !== undefined && context.wire !== TERMINAL_WIRE) return denied('terminal_role_denied', 403);
       if (context.credentialVersion < this.meta.credentialVersion) return denied('terminal_version_denied', 403);
       const generation = await this.replaceControl(context.credentialVersion);
       return this.mutate((effects, meta) => {
@@ -250,19 +258,19 @@ export class TerminalBroker {
       let data;
       try { data = await request.json(); } catch (_) { return denied('terminal_invalid_open', 400); }
       if (!isId(context.owner) || !isId(data.clientRequestId) || !validateTerminalSize(data.cols, data.rows) ||
+          data.terminalWire !== undefined && data.terminalWire !== TERMINAL_WIRE ||
           !Number.isSafeInteger(context.leaseUntil) || context.leaseUntil <= Date.now() || context.leaseUntil > Date.now() + TERMINAL_LIMITS.authLeaseMs) return denied('terminal_invalid_open', 400);
       const key = data.clientRequestId;
       const existingJob = this.jobs.get(key);
       if (existingJob) {
-        if (existingJob.owner !== context.owner || existingJob.cols !== data.cols || existingJob.rows !== data.rows) return denied('terminal_retry_mismatch');
+        if (existingJob.owner !== context.owner || existingJob.cols !== data.cols || existingJob.rows !== data.rows || existingJob.wire !== data.terminalWire) return denied('terminal_retry_mismatch');
         return (await existingJob.promise).clone();
       }
       if (this.jobs.size >= TERMINAL_LIMITS.maxSessions) return denied('terminal_capacity');
       const promise = this.open(context, data);
-      this.jobs.set(key, {promise, owner:context.owner, cols:data.cols, rows:data.rows});
+      this.jobs.set(key, {promise, owner:context.owner, cols:data.cols, rows:data.rows, wire:data.terminalWire});
       try { return await promise; } finally { this.jobs.delete(key); }
     }
-    const session = this.meta.sessions.find(s => s.id === context.sessionId);
     if (operation === 'attach') {
       if (request.headers.get('Upgrade') !== 'websocket' || !['browser','agent'].includes(context.role)) return denied('terminal_role_denied', 403);
       const hash = context.role === 'agent' && typeof context.ticket === 'string' ? await hashTicket(context.ticket) : null;
@@ -271,7 +279,8 @@ export class TerminalBroker {
         if (!this.live(s) || s.status !== 'pending' || context.validUntil <= Date.now()) return denied('terminal_session_not_pending');
         if (context.role === 'browser' && context.owner !== s.owner) return denied('terminal_owner_denied', 403);
         if (s[context.role]) return denied('terminal_duplicate_peer');
-        if (context.role === 'agent' && (!s.ticketHash || hash !== s.ticketHash || s.deadline <= Date.now())) return denied('terminal_ticket_denied', 403);
+        if (context.role === 'agent' && (!s.ticketHash || hash !== s.ticketHash || s.deadline <= Date.now() ||
+            s.tokenVersion !== undefined && s.tokenVersion !== context.tokenVersion)) return denied('terminal_ticket_denied', 403);
         if (context.role === 'agent') s.ticketHash = null;
         return this.accept(context, context.role, s, effects);
       });
@@ -309,16 +318,20 @@ export class TerminalBroker {
         if (context.credentialVersion !== meta.credentialVersion) return denied('terminal_version_denied', 403);
         const previous = [...meta.sessions, ...meta.closed].find(s => s.clientRequestId === data.clientRequestId);
         if (previous) {
-          if (previous.owner !== context.owner || previous.cols !== data.cols || previous.rows !== data.rows) return denied('terminal_retry_mismatch');
+          if (previous.owner !== context.owner || previous.cols !== data.cols || previous.rows !== data.rows || previous.browserWire !== data.terminalWire) return denied('terminal_retry_mismatch');
           if (!this.live(previous) || previous.status === 'reserved') return denied('terminal_session_expired');
-          return Response.json({sessionId:previous.id, leaseUntil:previous.leaseUntil});
+          return sessionResponse(previous);
         }
-        if (!this.control()?.deserializeAttachment()?.supported) return denied('terminal_agent_unavailable');
+        const control = this.control()?.deserializeAttachment();
+        if (!control?.supported || control.wire === TERMINAL_WIRE && control.validUntil <= Date.now()) return denied('terminal_agent_unavailable');
         if (meta.sessions.length >= TERMINAL_LIMITS.maxSessions) return denied('terminal_capacity');
         session = {id:crypto.randomUUID(), clientRequestId:data.clientRequestId, owner:context.owner, cols:data.cols, rows:data.rows,
           generation:meta.generation, credentialVersion:context.credentialVersion, ticketHash, status:'reserved',
           ownerExpiry:context.ownerExpiry, authorizationKey:context.authorizationKey, serverId:context.serverId, createdAt:Date.now(),
           deadline:Date.now() + TERMINAL_LIMITS.startTimeoutMs, leaseUntil:context.leaseUntil, browser:null, agent:null};
+        if (control.tokenVersion !== undefined) session.tokenVersion = control.tokenVersion;
+        if (control.wire) session.agentWire = control.wire;
+        if (data.terminalWire) session.browserWire = data.terminalWire;
         meta.sessions.push(session);
         return null;
       });
@@ -333,13 +346,14 @@ export class TerminalBroker {
       const admitted = await this.mutate((effects, meta) => {
         const current = meta.sessions.find(s => s.id === session.id);
         const control = this.control();
-        if (!this.live(current) || current.status !== 'reserved' || !control) return false;
+        if (!this.live(current) || current.status !== 'reserved' || !control ||
+            control.deserializeAttachment()?.wire === TERMINAL_WIRE && control.deserializeAttachment().validUntil <= Date.now()) return false;
         current.status = 'pending';
-        effects.push(() => control.send(JSON.stringify({type:'open', protocol:1, sessionId:current.id, ticket, cols:current.cols, rows:current.rows})));
+        effects.push(() => sendControl(control, {type:'open', protocol:1, sessionId:current.id, ticket, cols:current.cols, rows:current.rows}));
         return true;
       });
       if (!admitted) throw new Error('terminal_cancelled');
-      return Response.json({sessionId:session.id, leaseUntil:session.leaseUntil});
+      return sessionResponse(session);
     } catch (_) {
       await this.closeSession(session.id, 'admission_failed');
       return denied('terminal_admission_failed', 503);
@@ -365,8 +379,9 @@ export class TerminalBroker {
         const browser = this.peer(s, 'browser');
         if (!agent || !browser) throw new Error('terminal_pair_lost');
         s.status = 'starting';
-        effects.push(() => browser.send(JSON.stringify({type:'start', cols:s.cols, rows:s.rows})));
-        effects.push(() => agent.send(JSON.stringify({type:'start', cols:s.cols, rows:s.rows})));
+        const start = {type:'start', cols:s.cols, rows:s.rows};
+        if (s.browserWire !== TERMINAL_WIRE) effects.push(() => sendControl(browser, start));
+        effects.push(() => sendControl(agent, start));
       });
     } catch (_) {
       await this.closeSession(id, 'admission_failed');
@@ -389,8 +404,13 @@ export class TerminalBroker {
         const ws = this.peers.get(closed[role]);
         if (ws) effects.push(() => { try { ws.close(1000, reason); } catch (_) {} this.peers.delete(closed[role]); });
       }
-      effects.push(() => { try { this.control()?.send(JSON.stringify({type:'close', sessionId:id, reason})); } catch (_) {} });
-      meta.closed.push({id:closed.id, clientRequestId:closed.clientRequestId, owner:closed.owner, cols:closed.cols, rows:closed.rows});
+      effects.push(() => {
+        const control = this.control();
+        if (control && closed.generation === this.meta.generation) {
+          try { sendControl(control, {type:'close', sessionId:id, reason}); } catch (_) {}
+        }
+      });
+      meta.closed.push({id:closed.id, clientRequestId:closed.clientRequestId, owner:closed.owner, cols:closed.cols, rows:closed.rows, browserWire:closed.browserWire});
       // A bounded retry tombstone ring; no permanent session/idempotency history.
       meta.closed = meta.closed.slice(-32);
     });
@@ -453,7 +473,7 @@ export class TerminalBroker {
         const ack = new Promise(resolve => { pending = {ws:captured, frame, resolve}; });
         this.disables.set(a.connectionId, pending);
         timer = setTimeout(() => pending.resolve(false), TERMINAL_LIMITS.disableTimeoutMs);
-        captured.send(JSON.stringify(frame));
+        sendControl(captured, frame);
         localConfirmed = await ack;
         localReason = localConfirmed ? 'confirmed' : 'unconfirmed';
       }
@@ -484,8 +504,8 @@ export class TerminalBroker {
     const disable = this.disables.get(a?.connectionId);
     if (disable?.ws === ws) {
       try {
-        const frame = parseTerminalControl(message, 'agent-control');
-        if (frame.type === 'ping') { ws.send('{"type":"pong"}'); return; }
+        const frame = parseTerminalControl(message, 'agent-control', a.wire);
+        if (frame.type === 'ping') { sendControl(ws, {type:'pong'}); return; }
         if (frame.type === 'pong') return;
         if (frame.type !== 'disabled' || Object.keys(disable.frame).some(key => key !== 'type' && frame[key] !== disable.frame[key])) throw new Error('invalid_disabled');
         disable.resolve(true);
@@ -498,32 +518,43 @@ export class TerminalBroker {
     }
     if (a.role === 'agent-control') {
       try {
-        const frame = parseTerminalControl(message, 'agent-control');
+        const frame = parseTerminalControl(message, 'agent-control', a.wire);
         if (frame.type === 'hello') {
           if (a.supported) throw new Error('duplicate_hello');
+          if (a.wire === TERMINAL_WIRE) {
+            if (a.validUntil <= Date.now() || !await verifyTerminalAuthority(this.env.DB, a)) throw new Error('terminal_authority_denied');
+          }
           await this.mutate((effects, meta) => {
-            if (a.generation !== meta.generation || a.credentialVersion !== meta.credentialVersion) return;
+            if (a.generation !== meta.generation || a.credentialVersion !== meta.credentialVersion || this.peers.get(a.connectionId) !== ws) return;
+            if (ws.deserializeAttachment()?.supported || a.wire === TERMINAL_WIRE && a.validUntil <= Date.now()) throw new Error('invalid_hello');
             meta.hello = {version:a.credentialVersion, supported:true};
             effects.push(() => {
               a.supported = true;
               a.disableSupported = frame.capabilities.includes('terminal.disable.v1');
               ws.serializeAttachment(a);
-              if (a.disableSupported) ws.send(JSON.stringify({type:'bound', serverId:a.serverId, connectionId:a.connectionId,
-                generation:a.generation, credentialVersion:a.credentialVersion}));
+              if (a.disableSupported || a.wire === TERMINAL_WIRE) sendControl(ws, {type:'bound', serverId:a.serverId, connectionId:a.connectionId,
+                generation:a.generation, credentialVersion:a.credentialVersion});
             });
           });
-        } else if (frame.type === 'ping') ws.send('{"type":"pong"}');
+        } else if (a.wire === TERMINAL_WIRE) {
+          if (!a.supported || a.validUntil <= Date.now() || !await verifyTerminalAuthority(this.env.DB, a)) throw new Error('expired_control');
+          if (frame.type === 'ping') {
+            a.validUntil = Date.now() + TERMINAL_LIMITS.authLeaseMs;
+            ws.serializeAttachment(a);
+            sendControl(ws, {type:'pong'});
+          } else if (frame.type !== 'pong') throw new Error('unexpected_control');
+        } else if (frame.type === 'ping') sendControl(ws, {type:'pong'});
         else if (frame.type !== 'pong') throw new Error('unexpected_control');
       } catch (_) {
         // Diagnostic observation only; the strict protocol parser still rejects this peer.
-        if (typeof message === 'string' && new TextEncoder().encode(message).byteLength <= TERMINAL_LIMITS.controlFrameBytes && !a.supported) {
+        if (!a.wire && typeof message === 'string' && message.length <= TERMINAL_LIMITS.controlFrameBytes && new TextEncoder().encode(message).byteLength <= TERMINAL_LIMITS.controlFrameBytes && !a.supported) {
           let frame;
           try { frame = JSON.parse(message); } catch (_) {}
           if (frame?.type === 'hello' && Object.keys(frame).length === 4 && Number.isSafeInteger(frame.protocol) && typeof frame.platform === 'string' && /^[a-z]{1,32}$/.test(frame.platform) && Array.isArray(frame.capabilities) && frame.capabilities.length <= 16 && frame.capabilities.every(value => typeof value === 'string' && value.length <= 64)) {
             await this.mutate((effects, meta) => { if (a.generation === meta.generation && a.credentialVersion === meta.credentialVersion) meta.hello = {version:a.credentialVersion, supported:false}; });
           }
         }
-        await this.replaceControl(null);
+        await this.replaceControl(null, 0, a.generation);
       }
       return;
     }
@@ -531,7 +562,7 @@ export class TerminalBroker {
     if (pendingReady) {
       let bytes;
       try {
-        if (typeof message === 'string') { parseTerminalControl(message, a.role); bytes = new TextEncoder().encode(message).byteLength; }
+        if (typeof message === 'string') { parseTerminalControl(message, a.role, a.wire); bytes = new TextEncoder().encode(message).byteLength; }
         else { if (!validateTerminalDataFrame(message)) throw new Error('invalid_data'); bytes = Math.max(1, message.byteLength); }
         if (pendingReady.bytes + bytes > TERMINAL_LIMITS.creditBytes) throw new Error('credit_exceeded');
       } catch (_) { await this.closeSession(a.sessionId, 'protocol_error'); return; }
@@ -563,14 +594,15 @@ export class TerminalBroker {
         if (wasEmpty && message.byteLength) await this.scheduleAlarm();
         return;
       }
-      const frame = parseTerminalControl(message, a.role);
-      if (frame.type === 'ping') { ws.send('{"type":"pong"}'); return; }
+      const frame = parseTerminalControl(message, a.role, a.wire);
+      if (frame.type === 'ping') { sendControl(ws, {type:'pong'}); return; }
       if (frame.type === 'pong') return;
       if (frame.type === 'ready') {
         if (s.status !== 'starting') throw new Error('invalid_ready');
         const transition = (async () => {
           const success = await captureLoginEvent(this.env, { id: `terminal:${s.id}`, type: 'terminalConnected', serverId: this.meta.serverId,
             credentialVersion: s.credentialVersion, occurredAt: Date.now() });
+          if ((s.agentWire || s.browserWire) && !await verifyTerminalAuthority(this.env.DB, s)) throw new Error('terminal_authority_denied');
           await this.mutate((effects, meta) => {
             const current = meta.sessions.find(s => s.id === a.sessionId);
             if (!this.live(current) || current.status !== 'starting' || current.agent !== a.connectionId) throw new Error('invalid_ready');
@@ -579,7 +611,7 @@ export class TerminalBroker {
             current.status = 'running';
             meta.loginEventsPending = true;
             meta.loginEventToQueue = success;
-            effects.push(() => browser.send('{"type":"ready"}'));
+            effects.push(() => sendControl(browser, {type:'ready'}));
             effects.push(() => this.state.waitUntil(this.flushLoginSuccesses()));
           });
         })();
@@ -588,7 +620,8 @@ export class TerminalBroker {
         return;
       }
       if (frame.type === 'exit' || frame.type === 'error') {
-        if (frame.type === 'exit') this.peer(s, 'browser')?.send(JSON.stringify(frame));
+        const browser = this.peer(s, 'browser');
+        if (browser && (frame.type === 'exit' || s.browserWire === TERMINAL_WIRE)) sendControl(browser, frame);
         await this.closeSession(s.id, frame.type === 'exit' ? 'process_exit' : 'pty_start_failed');
         return;
       }
@@ -606,7 +639,7 @@ export class TerminalBroker {
         a.lastUserActivity = Date.now();
         ws.serializeAttachment(a);
       }
-      target.send(message);
+      sendControl(target, frame);
     } catch (_) { await this.closeSession(s.id, 'protocol_error'); }
   }
 
@@ -618,7 +651,7 @@ export class TerminalBroker {
     if (!a || this.peers.get(a.connectionId) !== ws) return;
     this.peers.delete(a.connectionId);
     if (a.generation !== this.meta.generation) return;
-    if (a.role === 'agent-control') await this.replaceControl(null);
+    if (a.role === 'agent-control') await this.replaceControl(null, 0, a.generation);
     else await this.closeSession(a.sessionId, 'peer_disconnected');
   }
 

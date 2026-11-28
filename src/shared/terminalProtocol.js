@@ -41,8 +41,16 @@ const CONTROL_FIELDS = {
 };
 const isId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value);
 const isCode = value => typeof value === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(value);
+export const TERMINAL_WIRE = 'cf.terminal.v1';
+const PREFIX = 'cf.terminal.';
 
-export function parseTerminalControl(text, role) {
+export function encodeTerminalControl({type, ...fields}, wire) {
+  return JSON.stringify(wire === TERMINAL_WIRE ? {
+    jsonrpc:'2.0', method:PREFIX + (type === 'ack' ? 'credit' : type), params:{version:1, ...fields}
+  } : {type, ...fields});
+}
+
+export function parseTerminalControl(text, role, wire, receiver) {
   if (typeof text !== 'string' || text.length > TERMINAL_LIMITS.controlFrameBytes ||
       new TextEncoder().encode(text).byteLength > TERMINAL_LIMITS.controlFrameBytes) {
     throw new RangeError('Invalid terminal control size');
@@ -52,6 +60,24 @@ export function parseTerminalControl(text, role) {
     frame = JSON.parse(text);
   } catch (_) {
     throw new RangeError('Invalid terminal control JSON');
+  }
+  if (wire === TERMINAL_WIRE) {
+    if (frame?.jsonrpc !== '2.0' || typeof frame.method !== 'string' || !frame.method.startsWith(PREFIX) ||
+        Object.keys(frame).length !== 3 || !frame.params || typeof frame.params !== 'object' || Array.isArray(frame.params) ||
+        frame.params.version !== 1 || Object.hasOwn(frame.params, 'type')) throw new RangeError('Invalid terminal notification');
+    // The frozen envelope and its flat params have disjoint keys. JSON.parse otherwise silently keeps the last duplicate.
+    const keys = new Set();
+    for (const [, literal, colon] of text.matchAll(/("(?:[^"\\]|\\[\s\S])*")(\s*:)?/g)) {
+      if (!colon) continue;
+      const key = JSON.parse(literal);
+      if (keys.has(key)) throw new RangeError('Duplicate terminal notification field');
+      keys.add(key);
+    }
+    const {version, ...params} = frame.params;
+    const method = frame.method.slice(PREFIX.length);
+    if (method === 'ack' || role === 'broker' && (receiver === 'browser' && ['start','resize'].includes(method) ||
+        receiver === 'agent' && ['ready','exit','error'].includes(method))) throw new RangeError('Invalid terminal notification direction');
+    frame = {type:method === 'credit' ? 'ack' : method, ...params};
   }
   if (!frame || Array.isArray(frame) || typeof frame !== 'object' ||
       !Object.hasOwn(ROLE_TYPES, role) || !ROLE_TYPES[role].includes(frame.type)) {

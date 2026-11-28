@@ -156,7 +156,7 @@ test('control generation replacement invalidates old tickets; malformed frames c
   } finally { await h.dispose(); }
 });
 
-test('idle control auto-heartbeats do not invoke broker code, D1, storage or alarms', async () => {
+test('idle legacy control heartbeats do not invoke D1, storage or alarms', async () => {
   const h = await harness();
   try {
     const control = await h.control();

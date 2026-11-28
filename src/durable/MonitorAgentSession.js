@@ -8,6 +8,7 @@ import { clearLatestReportUpdate } from '../utils/latestReportCache.js';
 import { parseAgentRpc, serializeAgentRpc, agentRpcErrorResponse, negotiateMonitorCapabilities } from '../shared/monitorAgentProtocol.js';
 import { ensureMonitorTelemetrySchema, recordMonitorBatch, recordMonitorStandard, recordMonitorLive, markMonitorLegacy, projectMonitorLatest, readMonitorLatest } from '../database/monitorTelemetry.js';
 import { readMonitorReporting } from '../services/monitorReporting.js';
+import { acceptSshEvents, scheduleLoginDelivery } from '../services/loginEvents.js';
 import { evaluateTrafficAlert } from '../services/notification.js';
 import { isValidMonitorPrincipal, MonitorTelemetryError } from '../shared/monitorTelemetry.js';
 export { isValidMonitorPrincipal } from '../shared/monitorTelemetry.js';
@@ -15,7 +16,8 @@ export { isValidMonitorPrincipal } from '../shared/monitorTelemetry.js';
 export const MONITOR_AGENT_KIND = 'monitor-agent';
 const OWNER_KEY = 'monitor-owner:';
 const LEASE_MS = 60000;
-const IMPLEMENTED = ['cf.report.batch','cf.ping.tasks','cf.reporting.configure'].map(method=>({method,version:1}));
+const SSH_EVENTS = 'cf.ssh.events';
+const IMPLEMENTED = ['cf.report.batch','cf.ping.tasks','cf.reporting.configure',SSH_EVENTS].map(method=>({method,version:1}));
 const TEXT_FACTS = ['hostname','os','kernel','arch','virt','cpu_name','agent_version','ipv4','ipv6'];
 const REPORT_FIELDS = ['boot_id','iface','uptime','cpu','load','mem_total','mem_used','swap_total','swap_used','disk_total','disk_used','net_rx_total','net_tx_total','net_rx','net_tx','tcp','udp','procs'];
 const cleanText = value => typeof value === 'string' ? [...value].filter(c => !/[\p{Cc}<>"']/u.test(c)).slice(0,128).join('') : '';
@@ -298,6 +300,7 @@ export class MonitorAgentSession {
         const owner={...this.owners.get(attachment.serverId),capabilities:accepted,
           previousCF:batchSelected ? this.owners.get(attachment.serverId).previousCF : false};
         await this.host.state.storage.put(OWNER_KEY+owner.serverId,owner);this.owners.set(owner.serverId,owner);
+        if (accepted.some(c=>c.method === SSH_EVENTS) && !await this.authorize(ws,true,false)) return;
         const result = {version:1,accepted,limits:{reportBatchBytes:524288,reportSamples:300,sshEvents:32,configBytes:65536,
           terminalControlBytes:4096,terminalDataBytes:16384,terminalCreditBytes:262144},fallbackPath:accepted.some(c=>c.method === 'cf.report.batch') ? '/api/agent/cf-report' : null};
         ws.send(serializeAgentRpc({kind:'response',id:rpc.id,result},{senderRole:'hub',receiverRole:'agent',implemented:IMPLEMENTED,expectedResponse:{id:rpc.id,method:rpc.method}}));
@@ -311,6 +314,23 @@ export class MonitorAgentSession {
           this.evaluateTraffic(attachment.serverId);
           ws.send(serializeAgentRpc({kind:'response',id:rpc.id,result:ack},{senderRole:'hub',receiverRole:'agent',implemented:IMPLEMENTED,negotiated:attachment.capabilities,expectedResponse:{id:rpc.id,method:rpc.method}}));
         } catch (error) {ws.send(JSON.stringify(batchFailure(error,rpc).body));}
+        return;
+      }
+      if (rpc.method === SSH_EVENTS) {
+        const last = rpc.params.events.at(-1)?.sequence ?? 0;
+        try {
+          const ack = await acceptSshEvents(this.host.env, attachment, rpc.params, {
+            leaseUntil:attachment.leaseUntil,
+            assertCurrent:() => this.authorize(ws,true,false)
+          });
+          if (!ack || !await this.authorize(ws,true,false)) return;
+          if (last) scheduleLoginDelivery(this.host.env,this.host.state);
+          // Certify only the range in this offer, even if D1 already has a higher cursor.
+          ws.send(serializeAgentRpc({kind:'response',id:rpc.id,result:{version:1,stream:ack.stream,sequence:last}},
+            {senderRole:'hub',receiverRole:'agent',implemented:IMPLEMENTED,negotiated:attachment.capabilities,expectedResponse:{id:rpc.id,method:SSH_EVENTS}}));
+        } catch (_) {
+          if (this.hasLease(ws,attachment)) ws.send(JSON.stringify({jsonrpc:'2.0',id:rpc.id,error:{code:-32603,message:'ssh_persistence_unavailable'}}));
+        }
         return;
       }
       const input = this.input(attachment);
@@ -499,7 +519,7 @@ export class MonitorAgentSession {
 
   async dispatchReporting(ws,realtimeState=null) {
     const a=ws.deserializeAttachment();
-    const params=await readMonitorReporting(this.host.env.DB,a.serverId);
+    const params=await readMonitorReporting(this.host.env.DB,a.serverId,a.capabilities.some(c=>c.method === SSH_EVENTS));
     if (!params) return;
     const active=(realtimeState || this.host._getAgentRealtimeState()).realtimeActive === true;
     params.transient={active,reportAfterMs:active ? params.persistent.activeReportIntervalSeconds*1000 : 60000,

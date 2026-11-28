@@ -109,11 +109,19 @@ export async function sshLoginEnabled(db, serverId, schema) {
   return config.rules.some(rule => rule.enabled && rule.type === 'sshLogin' && (rule.scope.mode === 'all' || rule.scope.serverIds.includes(serverId)) && rule.targetIds.some(id => config.channels.some(channel => channel.id === id && channel.enabled)));
 }
 
-export async function acceptSshEvents(env, node, report) {
+export async function acceptSshEvents(env, node, report, session) {
   if (!report) return null;
   const db = env.DB, config = report.events.length ? await loadNotificationConfig(db) : null, statements = [];
+  const nodeGuard = 'EXISTS (SELECT 1 FROM terminal_nodes n JOIN servers s ON s.id=n.server_id WHERE n.server_id=? AND n.token_version=?)';
+  if (session) {
+    // Start the atomic write only under the current token, lease and recipient-policy revision.
+    const policyGuard = config ? "AND COALESCE((SELECT json_extract(value,'$.revision') FROM settings WHERE key='notification_config'),0)=?" : '';
+    statements.push(db.prepare(`SELECT CASE WHEN ${nodeGuard} AND unixepoch('subsec')*1000 < ? ${policyGuard}
+      THEN 1 ELSE json('ssh_authority_unavailable') END`)
+      .bind(node.serverId,node.tokenVersion,session.leaseUntil,...(config ? [config.revision] : [])));
+  }
   statements.push(db.prepare(`INSERT INTO ssh_event_sources(server_id,token_version,state,source,observed_at)
-    SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM terminal_nodes n JOIN servers s ON s.id=n.server_id WHERE n.server_id=? AND n.token_version=?)
+    SELECT ?,?,?,?,? WHERE ${nodeGuard}
     ON CONFLICT(server_id) DO UPDATE SET token_version=excluded.token_version,state=excluded.state,source=excluded.source,observed_at=excluded.observed_at`)
     .bind(node.serverId, node.tokenVersion, report.state, report.source, Date.now(), node.serverId, node.tokenVersion));
   for (const event of report.events) {
@@ -121,12 +129,15 @@ export async function acceptSshEvents(env, node, report) {
     statements.push(...await queueStatements(db, config, { ...event, type: 'sshLogin', serverId: node.serverId, tokenVersion: node.tokenVersion, id: `ssh:${node.serverId}:${node.tokenVersion}:${report.stream}:${event.sequence}` },
       'AND ? > COALESCE((SELECT sequence FROM ssh_event_cursors WHERE server_id=? AND token_version=? AND stream=?),0)', [event.sequence, ...cursorArgs]));
     statements.push(db.prepare(`INSERT INTO ssh_event_cursors(server_id,token_version,stream,sequence)
-      SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM terminal_nodes n JOIN servers s ON s.id=n.server_id WHERE n.server_id=? AND n.token_version=?)
+      SELECT ?,?,?,? WHERE ${nodeGuard}
       ON CONFLICT(server_id,token_version,stream) DO UPDATE SET sequence=MAX(sequence,excluded.sequence)`)
       .bind(...cursorArgs, event.sequence, node.serverId, node.tokenVersion));
   }
-  await db.batch(statements);
+  if (session && !await session.assertCurrent()) return null;
+  const results = await db.batch(statements);
+  if (session && (results[1]?.meta?.changes !== 1 || results.some(result => !result.success))) throw new Error('SSH receipt unavailable');
   const row = await db.prepare('SELECT sequence FROM ssh_event_cursors WHERE server_id=? AND token_version=? AND stream=?').bind(node.serverId, node.tokenVersion, report.stream).first();
+  if (session && report.events.length && !(row?.sequence >= report.events.at(-1).sequence)) throw new Error('SSH cursor unavailable');
   return { stream: report.stream, sequence: row?.sequence || 0 };
 }
 

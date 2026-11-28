@@ -112,11 +112,19 @@ clock保留当前六字段 `local_ts,accurate_ts,offset_ms,source,round_trip_ms,
 
 没有上游CF能力时：正常监控与标准TCP任务继续；ICMP、>64配置、SSH、PTY、HTTPfallback/远程降频显示不可用，本地配置保留。能力缺失不能静默切弱鉴权或把ICMP称作TCP。
 
+### SSH 采集与耐久回执
+
+- SSH 事件与标准上报、批次回执分开。连接使用当前节点令牌和写入代际，且必须精确协商 `cf.ssh.events` v1。回执确认本次提交的末尾事件序号（仅状态帧为 `0`），不代表通知已发出。状态、游标和待投递通知使用原 D1 表；已提交事件重复上报不重复投递。
+- Agent 使用同一份后台 SSH 通知策略：节点须有显式 native reporting 配置，双方须协商 `cf.reporting.configure` 与 SSH，且该节点在启用的 SSH 登录规则范围内，规则至少有一个启用的目标渠道。没有显式配置时，不为启用 SSH 而覆盖本地上报间隔或 `collect0`；仅协商 SSH 时可以回报状态，不会启动采集。非 Linux 在采集策略启用时报告 `unsupported`。
+- Agent 启动或重连后须收到当前连接的策略才发送私有队列。普通断网期间，已确认的采集策略可继续运行；已知鉴权失败、对端不再支持扩展，或接到关闭配置时停止新采集。关闭策略后，原队列仍可在同一身份下取得回执，Worker 不向已撤销的接收者发通知。队列按站点、节点和令牌隔离，标准 `report`、批次 ACK、心跳与旧连接 ACK 均不能删除它。
+
 ## 4. 终端是原控制模型迁移，不是任意命令框架
 
 TerminalBroker仍拥有私有数据和credit。params只把原 `type` 替换为method，并加 `version:1`；保留原 camelCase字段及 `protocol:1`。private session attachment给出session/role，不接受另传sessionId来路由输入。fixtures记录 `legacyTerminalType`，小回归将每个示例转换后交给**现有真实** `parseTerminalControl` 校验。
 
 私有 `cf.terminal.hello(version1,protocol1,本地capabilities)` → `cf.terminal.bound(version1,当前绑定)` 自行完成终端v1协商；这两条bootstrap不要求此前有监控WSS或`cf.capabilities`成功。当前HTTP上报/监控WSS时段关闭时，独立终端控制仍应可用。PTY能力组对应open/close/start/ready/resize/credit/exit/error/ping/pong；可选`terminal.disable.v1`再允许disable/disabled。监控capability表是能力元数据，不授权限，也不成为旧HTTP/独立终端的新增前置条件。
+
+私有 Agent 控制升级用 `X-CFSM-Terminal-Protocol: cf.terminal.v1`；标准注册仅返回 token 时，可省略该升级的节点 ID，Worker 只按当前唯一有效 token 解析，私有 `bound` 返回该节点的身份。data 升级仍需要 bound 节点 ID、token 和一次 ticket，格式由 Broker 保存的会话决定。网页在原 `terminal_open` 请求和响应中使用 `terminalWire: "cf.terminal.v1"`，不回显时保持旧格式。新网页等 `ready`（尺寸在 REST 已提交；`start` 仅发送给 Agent）；旧网页仍收到旧 `start`。Broker 按接收端格式转发控制；binary 原样通过。同一个连接只接受其绑定格式。两种 ping 由 Broker 依 attachment 回复，旧 ping 不再在 DO 全局 auto-response 中旁路校验。
 
 | 方法 | 发送角色→接收角色 | 除version外的精确字段 |
 |---|---|---|

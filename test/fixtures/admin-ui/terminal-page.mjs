@@ -1,17 +1,20 @@
-import fs from 'node:fs';
 import path from 'node:path';
+import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import vue from '@vitejs/plugin-vue';
 import { createServer } from './notification-matrix-server.mjs';
 import { harness, until } from '../../terminal-harness.js';
 import en from '../../../src/frontend/locales/en.js';
+import { TERMINAL_WIRE } from '../../../src/shared/terminalProtocol.js';
 
 const require = createRequire(import.meta.url);
 const { chromium } = require('C:/Users/Administrator/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');
-const evidence = path.resolve('docs/superpowers/admin-ui-refactor/evidence/task-7');
-fs.mkdirSync(evidence, { recursive: true });
-const out = process.env.TERMINAL_PAGE_REPORT_DIR || fs.mkdtempSync(path.join(evidence, 'browser-'));
+const out = process.env.TERMINAL_PAGE_REPORT_DIR || (() => {
+  const evidence = path.resolve('docs/superpowers/admin-ui-refactor/evidence/task-7');
+  fs.mkdirSync(evidence, { recursive: true });
+  return fs.mkdtempSync(path.join(evidence, 'browser-'));
+})();
 fs.mkdirSync(out, { recursive: true });
 const report = { checks: [], errors: [], actions: [], input: [], resize: [], syntheticPeer: true, realPTY: false };
 let server, browser, h, page, context;
@@ -90,7 +93,12 @@ try {
       const data = req.postDataJSON(); report.actions.push(data.action);
       if (data.action.startsWith('terminal_')) {
         const response = await h.mf.dispatchFetch(req.url(), { method: 'POST', headers: await req.allHeaders(), body: req.postData() });
-        return route.fulfill({ status: response.status, body: await response.text(), headers: { 'content-type': 'application/json' } });
+      const body = await response.text();
+      if (data.action === 'terminal_open' && response.ok) {
+        assert.equal(data.terminalWire, TERMINAL_WIRE);
+        assert.equal(JSON.parse(body).terminalWire, TERMINAL_WIRE);
+      }
+      return route.fulfill({ status: response.status, body, headers: { 'content-type': 'application/json' } });
       }
       if (failMetadata && data.action === 'list') return route.fulfill({ status: 503, json: { error: 'metadata_unavailable' } });
       return route.fulfill({ json: { servers: [{ id: 'node-a', name: 'Hong Kong production node with a long name', region: 'HK', os: 'Debian 12' }], settings: { site_title: 'CF Monitor' } } });
@@ -111,7 +119,15 @@ try {
     for (const message of peer.messages) socket.send(typeof message === 'string' ? message : Buffer.from(message));
     peer.ws.on('message', (data, binary) => socket.send(binary ? data : data.toString()));
     peer.ws.on('close', () => socket.close());
-    socket.onMessage(data => peer.ws.readyState === 1 && peer.ws.send(data, { binary: typeof data !== 'string' }));
+    socket.onMessage(data => {
+      if (typeof data === 'string') {
+        const frame = JSON.parse(data);
+        assert.equal(frame.jsonrpc, '2.0');
+        assert.equal(frame.params.version, 1);
+        (report.browserMethods ||= []).push(frame.method);
+      }
+      if (peer.ws.readyState === 1) peer.ws.send(data, { binary: typeof data !== 'string' });
+    });
     socket.onClose(() => peer.ws.close());
   });
   page = await context.newPage();
@@ -132,6 +148,7 @@ try {
     assert.equal(await page.locator('.xterm-helper-textarea').evaluate(e => e === document.activeElement), true, 'keyboard input waits for both menu release and running session');
     await page.keyboard.type('id'); await page.keyboard.press('Enter');
     await until(() => report.input.join('').includes('id\r'));
+    await until(() => report.browserMethods?.includes('cf.terminal.credit'));
     report.retryKeyboardBytes = report.input.join('');
     assert.equal(report.retryKeyboardBytes,'id\r');
     report.input.length = 0;

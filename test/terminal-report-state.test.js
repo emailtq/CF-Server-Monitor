@@ -2,8 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { harness, controls, openPair, until } from './terminal-harness.js';
 import { addServerColumns } from '../src/database/updateDatabase.js';
-import { clearServersListCache, getServerDetail } from '../src/utils/cache.js';
-import { handleUpdate } from '../src/handlers/update.js';
+import { clearServersListCache } from '../src/utils/cache.js';
 import { saveSiteOptions, clearSiteSettingsCache } from '../src/utils/settings.js';
 import { saveTerminalObservation } from '../src/database/terminal.js';
 
@@ -60,13 +59,7 @@ test('interleaved HTTP/WSS same-value watermarks reject stale inverse observatio
   const h = await setup();
   try {
     const at=Date.now(), peer=await h.socket('/update', h.agentHeaders());
-    const env={DB:h.db,API_SECRET:secret,METRICS_BROADCASTER:await broadcasterBinding(h)};
-    const pending=[];
-    const direct=async body=>{
-      const result=await handleUpdate(new Request('https://example.com/update',{method:'POST',headers:h.agentHeaders(body.id || 'node-a'),body:JSON.stringify(body)}),env,{waitUntil(promise) {pending.push(promise);}});
-      await Promise.all(pending.splice(0));
-      return result;
-    };
+    const direct=body=>post(h,body);
     assert.equal((await direct(report(false,at))).status,200);
     await send(peer,report(false,at+40));
     assert.equal((await direct(report(true,at+20))).status,200);
@@ -161,27 +154,19 @@ test('central observation failure retries, independent nodes progress, and bound
   } finally {await h.fetch('/test/report-release');await h.dispose();}
 });
 
-test('HTTP forwards only validated metadata in a fresh minimal internal request, never external headers or secrets', async () => {
+test('owned Worker HTTP validates terminal observation before D1; forged external context cannot select another node', async () => {
   const h=await setup();
   try {
-    const binding=await broadcasterBinding(h), seen=[], pending=[];
-    const env={DB:h.db,API_SECRET:secret,METRICS_BROADCASTER:{idFromName:id=>binding.idFromName(id),get:id=>({async fetch(request,options) {
-      if (typeof request!=='string') seen.push({url:request.url,headers:Object.fromEntries(request.headers),body:await request.clone().json()});
-      return binding.get(id).fetch(request,options);
-    }})}};
-    const direct=async body=>{
-      const result=await handleUpdate(new Request('https://example.com/update',{method:'POST',headers:{Cookie:'forged','X-CFSM-Terminal-Context':'forged',...h.agentHeaders()},body:JSON.stringify(body)}),env,{waitUntil(p){pending.push(p);}});
-      await Promise.all(pending.splice(0));return result;
-    };
+    const direct=body=>h.fetch('/update',{method:'POST',headers:{Cookie:'forged','X-CFSM-Terminal-Context':JSON.stringify({serverId:'node-b',terminal_enabled:false}),...h.agentHeaders()},body:JSON.stringify(body)});
     assert.equal((await direct(report(true))).status,200);
-    assert.equal(seen.length,1);
-    assert.deepEqual(Object.keys(seen[0].body).sort(),['id','report_at','terminal_enabled']);
-    assert.deepEqual(seen[0].headers,{'content-type':'application/json'});
-    assert.equal(JSON.stringify(seen).includes(secret),false);
+    const before=await row(h);
+    assert.equal(before.terminal_local_enabled,1);
+    assert.equal((await h.db.prepare("SELECT terminal_local_enabled FROM servers WHERE id='node-b'").first()).terminal_local_enabled,null);
     assert.equal((await direct(report('true'))).status,400);
     assert.equal((await direct(report(true,Date.now(),{secret:'wrong'}))).status,401);
+    assert.equal((await direct(report(false,Date.now(),{id:'node-b'}))).status,401);
     assert.equal((await direct(report(undefined))).status,200);
-    assert.equal(seen.length,1);
+    assert.equal((await row(h)).terminal_local_observed_at,before.terminal_local_observed_at);
     await saveSiteOptions(h.db,{is_public:'true'});
     const publicResponse=await h.fetch('/api/servers');
     assert.equal(publicResponse.status,200);
@@ -372,16 +357,9 @@ test('stale/order/duplicate observations cannot override newer D1 state, cached 
   const h = await setup();
   try {
     const at=Date.now();
-    const env={DB:h.db,API_SECRET:secret,METRICS_BROADCASTER:await broadcasterBinding(h)};
-    const pending=[];
-    const ctx={waitUntil(promise) {pending.push(promise);}};
-    const direct = async body => {
-      const result=await handleUpdate(new Request('https://example.com/update',{method:'POST',headers:h.agentHeaders(body.id || 'node-a'),body:JSON.stringify(body)}),env,ctx);
-      await Promise.all(pending.splice(0));
-      return result;
-    };
+    const direct=body=>post(h,body);
     assert.equal((await direct(report(true,at))).status,200);
-    assert.equal((await getServerDetail(h.db,'node-a',true)).terminal_local_enabled,1);
+    assert.equal((await row(h)).terminal_local_enabled,1);
     assert.equal((await post(h,report(false,at+20))).status,200);
     assert.equal((await direct(report(true,at+10))).status,200);
     assert.equal((await row(h)).terminal_local_enabled,0);

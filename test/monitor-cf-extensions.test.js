@@ -1,0 +1,145 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createMonitorRuntimeFixture, until, frames, send, sshPolicy } from './fixtures/monitor-runtime.mjs';
+import { issueNodeToken } from '../src/database/nodeCredentials.js';
+import { loginEventDiagnostics } from '../src/database/loginEvents.js';
+import { prepareMonitorReporting } from '../src/services/monitorReporting.js';
+import { saveNotificationConfig } from '../src/database/notifications.js';
+
+const ssh = 'cf.ssh.events';
+const report = (events = [{ sequence:1, occurredAt:Date.now(), user:'fixture-user', address:'192.0.2.8', method:'publickey' }]) =>
+  ({ version:1, stream:'fixture-stream', events, state:'watching', source:'journal' });
+const response = async (peer, id) => {
+  await until(() => frames(peer).some(frame => frame.id === id), `response ${id}`);
+  return frames(peer).find(frame => frame.id === id);
+};
+const negotiate = (peer, methods = [ssh]) => {
+  send(peer, 'cf.capabilities', { version:1, supports:methods.map(method => ({ method, version:1 })) }, 'cap');
+  return response(peer, 'cap');
+};
+const seedPolicy = (db, enabled) => db.prepare("INSERT INTO settings(key,value) VALUES('notification_config',?)").bind(JSON.stringify(sshPolicy(enabled))).run();
+const rowCount = async (db, table) => (await db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).first()).n;
+
+test('native SSH status receives a separate durable ACK from the real Worker', async t => {
+  const h = await createMonitorRuntimeFixture(t);
+  const peer = await h.socket();
+  await negotiate(peer);
+  send(peer, ssh, { ...report([]), state:'unsupported', source:'' }, 'ssh-status');
+  assert.deepEqual((await response(peer, 'ssh-status')).result, { version:1, stream:'fixture-stream', sequence:0 });
+  assert.deepEqual(await h.db.prepare('SELECT server_id,state,source FROM ssh_event_sources').first(),
+    { server_id:'node-a', state:'unsupported', source:'' });
+});
+
+test('native SSH authority is per negotiated socket and never trusts a supplied node', async t => {
+  const h = await createMonitorRuntimeFixture(t);
+  assert.equal((await h.socket('/api/agent/ws',null)).status,401);
+  const peer = await h.socket();
+  send(peer, ssh, report(), 'unnegotiated');
+  assert.equal((await response(peer,'unnegotiated')).error.code,-32601);
+  assert.deepEqual((await negotiate(peer)).result.accepted,[{method:ssh,version:1}]);
+  send(peer, ssh, {...report(),serverId:'node-b'}, 'other-node');
+  assert.equal((await response(peer,'other-node')).error.code,-32602);
+  send(peer,'cf.reporting.configure',{version:1},'wrong-role');
+  assert.equal((await response(peer,'wrong-role')).error.code,-32600);
+  send(peer, ssh, report(Array.from({length:33},(_,i)=>({...report().events[0],sequence:i+1}))), 'too-many');
+  assert.equal((await response(peer,'too-many')).error.code,-32602);
+  assert.equal(await rowCount(h.db,'ssh_event_sources'),0);
+  const oversized = JSON.stringify({jsonrpc:'2.0',method:ssh,id:'oversized',params:report()})+' '.repeat(65536);
+  const expired = await h.socket('/api/agent/ws','node-b');
+  await negotiate(expired);
+  const expiredClose = new Promise(resolve=>expired.ws.once('close',resolve));
+  await h.control('expire');
+  send(expired,ssh,report(),'expired');
+  assert.equal(await expiredClose,1008);
+  assert.equal(await rowCount(h.db,'ssh_event_sources'),0);
+  const fresh = await h.socket();
+  await negotiate(fresh);
+  const oversizedClose = new Promise(resolve=>fresh.ws.once('close',resolve));
+  fresh.ws.send(oversized);
+  assert.equal(await oversizedClose,1008);
+  assert.equal(await rowCount(h.db,'login_events'),0);
+});
+
+test('native SSH commit rollback and cursor readback failure never ACK; replay does not resend', async t => {
+  const sends=[];
+  const h=await createMonitorRuntimeFixture(t,{public:true,outboundService:async request=>{sends.push(await request.json());return Response.json({ok:true});}});
+  await seedPolicy(h.db);
+  let peer=await h.socket();
+  await negotiate(peer);
+  const payload=report();
+  await h.control('fault',{sshBatch:true});
+  send(peer,ssh,payload,'rollback');
+  assert.equal((await response(peer,'rollback')).error.message,'ssh_persistence_unavailable');
+  for (const table of ['ssh_event_sources','ssh_event_cursors','login_events','login_event_deliveries']) assert.equal(await rowCount(h.db,table),0);
+  await h.control('fault',{sshBatch:false,sshRead:true});
+  send(peer,ssh,payload,'lost-read');
+  assert.equal((await response(peer,'lost-read')).error.message,'ssh_persistence_unavailable');
+  for (const table of ['ssh_event_sources','ssh_event_cursors','login_events','login_event_deliveries']) assert.equal(await rowCount(h.db,table),1);
+  await h.control('fault',{sshRead:false});
+  await h.control('rebuild');
+  peer=await h.socket();
+  await negotiate(peer);
+  send(peer,ssh,payload,'retry');
+  assert.deepEqual((await response(peer,'retry')).result,{version:1,stream:'fixture-stream',sequence:1});
+  await until(async()=> (await h.db.prepare('SELECT state FROM login_event_deliveries').first()).state==='sent');
+  send(peer,ssh,payload,'again');
+  assert.equal((await response(peer,'again')).result.sequence,1);
+  assert.equal(await rowCount(h.db,'login_events'),1);
+  assert.equal(sends.length,1);
+  assert.match(sends[0].text,/fixture-user/);
+  const publicViewer=await h.socket('/api/ws?monitor_protocol=1',null);
+  assert.equal(publicViewer.status,101);
+  await until(()=>publicViewer.messages.length>0);
+  const publicNodes=await h.fetch('/api/nodes');
+  assert.equal(publicNodes.status,200);
+  for (const value of [publicViewer.messages.join(''),await publicNodes.text()]) assert.doesNotMatch(value,/fixture-user|192\.0\.2\.8|fixture-stream|ssh_events/);
+  const anonymous=await h.fetch('/admin/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'get_login_event_status'})});
+  assert.equal(anonymous.status,401);
+  assert.doesNotMatch(JSON.stringify(await loginEventDiagnostics(h.db)),/fixture-user|192\.0\.2\.8|fixture-stream/);
+  assert.doesNotMatch(JSON.stringify(await h.snapshot()),/fixture-user|192\.0\.2\.8|fixture-stream/);
+});
+
+test('scoped notification policy updates native config and revokes details; stale tokens cannot advance the cursor', async t => {
+  let sends=0;
+  const h=await createMonitorRuntimeFixture(t,{outboundService:async()=>{sends++;return Response.json({ok:true});}});
+  await seedPolicy(h.db);
+  for (const id of ['node-a','node-b']) await h.db.batch([prepareMonitorReporting(h.db,id,{collect_interval:0,report_interval:60,wss_report_interval:2,reset_day:1,connection_mode:'auto'},'')]);
+  const [a,b]=await Promise.all([h.socket(),h.socket('/api/agent/ws','node-b')]);
+  const methods=[ssh,'cf.reporting.configure','cf.report.batch'];
+  await negotiate(a,methods);
+  await negotiate(b,methods);
+  const configs=peer=>frames(peer).filter(f=>f.method==='cf.reporting.configure');
+  await until(()=>configs(a).length && configs(b).length);
+  assert.equal(configs(a)[0].params.persistent.sshLoginEnabled,true);
+  assert.equal(configs(b)[0].params.persistent.sshLoginEnabled,false);
+  assert.equal(configs(a)[0].params.persistent.collectIntervalSeconds,0);
+  await h.control('fault',{pauseSshBatch:true});
+  send(a,ssh,report(),'stale-policy');
+  await until(async()=> (await h.snapshot()).fault.paused);
+  const {channels,rules}=sshPolicy(false);
+  await saveNotificationConfig(h.db,{expectedRevision:1,channels,rules});
+  await h.control('release');
+  assert.equal((await response(a,'stale-policy')).error.message,'ssh_persistence_unavailable');
+  assert.equal(await rowCount(h.db,'login_events'),0);
+  await h.control('config');
+  await until(()=>configs(a).length===2);
+  assert.equal(configs(a)[1].params.persistent.sshLoginEnabled,false);
+  assert.notEqual(configs(a)[1].params.revision,configs(a)[0].params.revision);
+  send(a,ssh,{...report(),state:'disabled'},'drain');
+  assert.equal((await response(a,'drain')).result.sequence,1);
+  const event=await h.db.prepare('SELECT payload,targets FROM login_events').first();
+  assert.deepEqual(Object.keys(JSON.parse(event.payload)).sort(),['occurredAt','type']);
+  assert.equal(event.targets,'[]');
+  assert.equal(sends,0);
+  await h.control('fault',{pauseSshBatch:true});
+  send(a,ssh,report([{...report().events[0],sequence:2}]),'revoked-during-commit');
+  await until(async()=> (await h.snapshot()).fault.paused);
+  await issueNodeToken(h.db,'node-a');
+  await h.control('release');
+  assert.equal((await response(a,'revoked-during-commit')).error.message,'ssh_persistence_unavailable');
+  const closed=new Promise(resolve=>a.ws.once('close',resolve));
+  send(a,ssh,report([{...report().events[0],sequence:2}]),'revoked');
+  assert.equal(await closed,1008);
+  assert.equal((await h.db.prepare('SELECT sequence FROM ssh_event_cursors').first()).sequence,1);
+  assert.equal((await loginEventDiagnostics(h.db)).sources.length,0,'old token diagnostics must disappear');
+});
