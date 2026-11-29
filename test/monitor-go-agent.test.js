@@ -12,6 +12,9 @@ import WebSocket, { WebSocketServer } from 'ws';
 import { createMonitorRuntimeFixture, sshPolicy } from './fixtures/monitor-runtime.mjs';
 import { readMonitorTelemetry } from '../src/database/monitorTelemetry.js';
 import { prepareMonitorReporting } from '../src/services/monitorReporting.js';
+import { generateToken } from '../src/middleware/auth.js';
+import { readMonitorCorrection } from '../src/database/monitorTelemetry.js';
+import { startCorrectionBrowserFixture } from './fixtures/monitor-correction-browser.mjs';
 import { parseMonitorBatch } from '../src/shared/monitorTelemetry.js';
 import { monitorReceiptText } from '../src/shared/monitorTelemetry.js';
 import { changeLatencyTasks } from '../src/database/latencyTasks.js';
@@ -28,14 +31,14 @@ function run(command, args, options = {}) {
   const done = new Promise((resolve, reject) => {child.on('error', reject);child.on('close', code => resolve({code,output}));});
   return {child, done};
 }
-async function waitFor(predicate, description) {
-  const deadline = Date.now() + 90000;
+async function waitFor(predicate, description, timeoutMs = 90000) {
+  const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) { if (await predicate()) return; await new Promise(resolve => setTimeout(resolve,100)); }
   throw new Error(`Timed out: ${description}`);
 }
 
 test('actual Go Execute/Run → TLS Bearer → current Worker/DO: monitoring, probes and native SSH receipts',
-  {timeout:360000, skip:!existsSync(go)||!existsSync(agent) ? 'requires adjacent Agent and Go1.27.3 toolchain; set CFSM_MONITOR_GO/AGENT_ROOT' : false}, async t => {
+  {timeout:process.env.CFSM_MONITOR_BROWSER_EVIDENCE?600000:360000, skip:!existsSync(go)||!existsSync(agent) ? 'requires adjacent Agent and Go1.27.3 toolchain; set CFSM_MONITOR_GO/AGENT_ROOT' : false}, async t => {
   const dir = await mkdtemp(join(tmpdir(),'cfsm-monitor-go-'));
   const stateName=`.cfsm-s3-monitor-${process.pid}-${randomUUID()}`;
   const stateParent=join(homedir(),stateName);
@@ -52,7 +55,7 @@ test('actual Go Execute/Run → TLS Bearer → current Worker/DO: monitoring, pr
   const listener=net.createServer(socket=>socket.destroy());await new Promise(resolve=>listener.listen(0,'127.0.0.1',resolve));
   t.after(()=>listener.close());
   const refused=net.createServer();await new Promise(r=>refused.listen(0,'127.0.0.1',r));const refusedPort=refused.address().port;await new Promise(r=>refused.close(r));
-  for(const kind of ['manual','run','standard','ssh']) {
+  for(const kind of ['manual','run','standard','ssh','correction']) {
     if(process.env.CFSM_MONITOR_GO_KINDS && !process.env.CFSM_MONITOR_GO_KINDS.split(',').includes(kind)) continue;
     if(kind==='ssh' && process.platform==='linux') continue; // Do not open the machine's journal or auth log.
     const isSSH=kind==='ssh', sends=[];
@@ -84,6 +87,8 @@ test('actual Go Execute/Run → TLS Bearer → current Worker/DO: monitoring, pr
       finally {if(fail) await h.control('fault',{telemetryRead:false});}
     });
     const wsServer=new WebSocketServer({noServer:true});
+    wsServer.on('headers',(headers,request)=>{if(request.correctionVersion==='2')headers.push('X-CFSM-Reporting-Version: 2');});
+    let lostCorrection=null;
     relay.on('upgrade',(req,socket,head)=>{
       requests.push(req.url);
       if(blockUpgrade){socket.end('HTTP/1.1 503 Test outage\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');return;}
@@ -91,7 +96,9 @@ test('actual Go Execute/Run → TLS Bearer → current Worker/DO: monitoring, pr
         const target=new URL(req.url,runtime);target.protocol='ws:';
         const headers={'MF-Original-URL':`https://example.com${req.url}`};
         for(const name of ['authorization','user-agent','accept','x-agent-version','x-agent-config-schema','x-agent-config-md5'])if(req.headers[name])headers[name]=req.headers[name];
+        if(kind==='correction' && req.headers['x-cfsm-reporting-version'])headers['x-cfsm-reporting-version']=req.headers['x-cfsm-reporting-version'];
         const upstream=new WebSocket(target,{headers});upstreams.push(upstream);
+        upstream.on('upgrade',response=>{req.correctionVersion=response.headers['x-cfsm-reporting-version'];});
         upstream.on('error',()=>socket.destroy());
         upstream.on('unexpected-response',(_r,response)=>{socket.end(`HTTP/1.1 ${response.statusCode} Rejected\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);response.resume();});
         upstream.on('open',()=>wsServer.handleUpgrade(req,socket,head,client=>{
@@ -103,6 +110,9 @@ test('actual Go Execute/Run → TLS Bearer → current Worker/DO: monitoring, pr
           });
           upstream.on('message',(raw,binary)=>{
             if(!binary)outbound.push(raw.toString());
+            if(kind==='correction' && !lostCorrection && !binary && JSON.parse(raw).params?.trafficCorrection?.action==='committed') {
+              lostCorrection=JSON.parse(raw);blockUpgrade=true;client.terminate();upstream.terminate();return;
+            }
             if(dropACK&&!binary&&JSON.parse(raw).result?.durableThrough){dropACK=false;blockUpgrade=true;client.terminate();upstream.terminate();return;}
             if(dropSSH&&!binary&&JSON.parse(raw).result?.sequence===1){lostSSH=JSON.parse(raw);dropSSH=false;blockUpgrade=true;client.terminate();upstream.terminate();return;}
             client.send(raw,{binary});
@@ -198,6 +208,35 @@ test('actual Go Execute/Run → TLS Bearer → current Worker/DO: monitoring, pr
         const expected=kind==='manual'?2:1;
         await waitFor(async()=> (await h.db.prepare("SELECT COUNT(*) n FROM monitor_telemetry_receipts WHERE server_id='node-a'").first()).n>=expected,'real CF batch D1');
         await waitFor(async()=> (await queue())[0].Through>=expected,'WS ACK clears private queue after reconnect');
+      }
+      if(kind==='correction') {
+        const adminToken=await generateToken({}, {jwt_secret:'s'.repeat(64)});
+        const admin=async data=>{const response=await h.fetch('/admin/api',{method:'POST',headers:{Authorization:`Bearer ${adminToken}`,'Content-Type':'application/json'},body:JSON.stringify(data)});assert.equal(response.status,200,await response.clone().text());return response.json();};
+        const first=await admin({action:'traffic_correction_submit',serverId:'node-a',requestId:'actual-go-one',expectedOperationId:'0',rxGB:'10'});
+        assert.equal(first.correctionApplied,false);
+        await waitFor(()=>lostCorrection,'D1 committed; final decision dropped before real Go receives it');
+        const committed=await readMonitorCorrection(h.db,'node-a');assert.equal(committed.status,'committed');
+        const retained=(await queue())[0];assert.equal(retained.Correction.status,'prepared');
+        assert.deepEqual(retained.Correction.cutoff,lostCorrection.params.trafficCorrection.cutoff);
+        assert.equal((await admin({action:'traffic_correction_status',serverId:'node-a'})).month.rx,'10737418240');
+        child.child.kill();await child.done;
+        await h.control('rebuild');blockUpgrade=false;child=startChild();
+        await waitFor(async()=>(await queue())[0].Correction?.status==='committed','same private queue reopened; committed decision persisted by real Go');
+        const recovered=(await queue())[0];assert.deepEqual(recovered.Correction.cutoff,retained.Correction.cutoff);
+        const replayed=await admin({action:'traffic_correction_submit',serverId:'node-a',requestId:'actual-go-one',expectedOperationId:'0',rxGB:'10'});
+        assert.equal(replayed.operation.operationId,first.operation.operationId);assert.equal(replayed.correctionApplied,true);
+        const second=await admin({action:'traffic_correction_submit',serverId:'node-a',requestId:'actual-go-two',expectedOperationId:'1',rxGB:'10'});
+        assert.equal(second.operation.operationId,'2');
+        await waitFor(async()=>(await queue())[0].Correction?.operationId==='2'&&(await queue())[0].Correction?.status==='committed','new same-amount correction commits with fresh cutoff');
+        const status=await admin({action:'traffic_correction_status',serverId:'node-a'});assert.equal(status.correctionApplied,true);assert.equal(status.month.rx,'10737418240');
+        const list=await admin({action:'list'});assert.equal(String(list.servers.find(n=>n.id==='node-a').net_rx_monthly),'10737418240');
+        const detail=await h.fetch('/api/server?id=node-a',{headers:{Authorization:`Bearer ${adminToken}`}});assert.equal(detail.status,200);
+        const detailData=await detail.json();assert.equal(String(detailData.server?.net_rx_monthly ?? detailData.net_rx_monthly),'10737418240');
+        await save('S3-GoAgent-correction-closed-loop.json',JSON.stringify({first,committed,retained,recovered,replayed,second,status,detailData},null,2));
+        if(process.env.CFSM_MONITOR_BROWSER_EVIDENCE) {
+          const browser=await startCorrectionBrowserFixture(h,adminToken,process.env.CFSM_MONITOR_BROWSER_EVIDENCE);
+          try {await waitFor(()=>browser.finished(),'same actual Go/D1 state read back in compiled Admin browser',300000);}finally{await browser.close();}
+        }
       }
       const snapshot=await h.snapshot(),core=await readMonitorTelemetry(h.db,'node-a',{from:Date.now()-300000,to:Date.now()+300000});
       const frames=inbound.map(r=>JSON.parse(r)),replies=outbound.map(r=>JSON.parse(r)),caps=replies.find(r=>r.result?.accepted).result;

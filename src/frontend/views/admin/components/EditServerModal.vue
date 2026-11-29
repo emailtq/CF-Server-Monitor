@@ -179,16 +179,18 @@
             {{ trans.rxCorrection }} (GB)
             <HelpTooltip :text="trans.correctionHint" />
           </label>
-          <input type="number" name="edit_rx_correction" autocomplete="off" v-model="editForm.rx_correction" class="form-input" placeholder="0" min="0" step="0.1">
+          <input type="text" inputmode="decimal" name="edit_rx_correction" autocomplete="off" v-model="editForm.rx_correction" :disabled="saving" class="form-input" placeholder="0">
         </div>
         <div class="form-group flex-1">
           <label class="form-label">
             {{ trans.txCorrection }} (GB)
             <HelpTooltip :text="trans.correctionHint" />
           </label>
-          <input type="number" name="edit_tx_correction" autocomplete="off" v-model="editForm.tx_correction" class="form-input" placeholder="0" min="0" step="0.1">
+          <input type="text" inputmode="decimal" name="edit_tx_correction" autocomplete="off" v-model="editForm.tx_correction" :disabled="saving" class="form-input" placeholder="0">
         </div>
       </div>
+      <p v-if="editForm.traffic_correction?.status" class="server-secondary" role="status">{{ trans['correction_' + editForm.traffic_correction.status] }}</p>
+      <div v-if="editForm.traffic_correction" class="admin-form-actions"><button type="button" class="btn" :disabled="saving" @click="$emit('refresh-correction')">{{ trans.refresh }}</button><button v-if="['queued','prepared','unsupported'].includes(editForm.traffic_correction.status)" type="button" class="btn" :disabled="saving" @click="$emit('cancel-correction')">{{ trans.cancel }}</button></div>
 <p class="server-secondary">{{ trans.latencyNodeHint }}</p><div class="admin-form-actions"><a class="btn admin-quiet" :href="`/#/server/${encodeURIComponent(editForm.id)}?apiIndex=${selectedApiIndex}`">{{ trans.view }}</a><button type="button" class="btn" @click="$emit('terminal-access')">{{ trans.terminalAccess }}</button></div></details><p v-if="error" class="text-red" role="alert">{{ error }}</p></div></template>
     <template #footer>
       <button @click="$emit('close')" class="btn" :disabled="saving">{{ trans.cancel }}</button>

@@ -90,7 +90,19 @@ O 正常发所有上述字段（`collect.rs:117–149`）。H 允许旧 report �
 
 `persistent` 完整字段：`collectIntervalSeconds`（0/1/2/5/10）、`batchIntervalSeconds`（30/60/120/180）、`activeReportIntervalSeconds`（1–5）、`resetDay`（0–31）、`interface`、`connectionMode`（auto/http）、`sshLoginEnabled`、`userAgent`（沿现有安全验证，100字符上限）。revision沿现有config MD5身份，非授权凭据。`transient` 可含 active/reportAfterMs/idleBatchIntervalSeconds/expiresAt；到期恢复持久策略，不写本地持久值；空闲批至少60秒。新默认采样2秒、batch60秒；显式 collect0 保留“关闭历史样本”的旧用户选择，不能作为省钱默认。
 
-`trafficCorrection` 只执行现有 rxGB/txGB 有界修正（最多1000000GB），确认实际成功；Task4 将该行为接到同一权威账本。本地 `TerminalEnabled/AutoUpdate/UpdateProxy/token` 不进入远程配置。现有 `update` 标志不扩成任意命令；自动更新继续使用本地策略和经过校验的官方发行渠道。
+v1 `trafficCorrection` 仍只有 rxGB/txGB，无法表示操作、账期和采样分界；native Agent 保留拒绝，普通 v1 configure 的 `correctionApplied:false` 不表示修账。Task6 S3 的显式 v2 见下节。legacy CF Agent 的原校正入口保持原义。本地 `TerminalEnabled/AutoUpdate/UpdateProxy/token` 不进入远程配置。现有 `update` 标志不扩成任意命令；自动更新继续使用本地策略和经过校验的官方发行渠道。
+
+### CF 私有 reporting v2：当期流量校正
+
+新 Agent 在原经 Bearer 认证的 WebSocket upgrade 声明 `X-CFSM-Reporting-Version: 2`，Worker 以相同响应头显式选择。没有双向选择就继续原 v1 能力；v1 `cf.capabilities` 的 supports/accepted 不增加 v2，batch/configure 必须仍已协商。该选择不授权管理操作，也不改变标准 REST/WS。
+
+v2 仅用于校正。`cf.reporting.configure` params 为 `{version:2,revision,persistent,trafficCorrection}`，persistent 与已应用的普通配置一致。trafficCorrection 为 `{operationId,rxGB,txGB,periodStart,expiresAt,action,cutoff?}`：action 是 `prepare|committed|cancelled`，cutoff 是 inclusive `{stream,sequence}`。prepare 不带 cutoff；committed 必带；Worker 尚未获知分界时 cancelled 可省略，Agent 回显其已保存的实际分界。result 为 `{version:2,revision,persisted,trafficCorrection:{operationId,rxGB,txGB,periodStart,expiresAt,status,cutoff?}}`，status 是 `prepared|committed|cancelled`。
+
+Worker 在节点/凭据域中持久分配正十进制单调 operationId 字符串；配置 MD5 不是操作身份。CF 管理入口使用 `traffic_correction_status|submit|cancel`，提交绑定 requestId/expectedOperationId；重试复用身份，新提交即使金额相同也分配新号。金额为有界十进制字符串，GB 仍是 1024³ bytes，单方向另一向明确置 0。periodStart 用 Task4 UTC trafficCalendar 的 YYYY-MM-DD；expiresAt 是独占 UTC epoch-ms 上界，不超过一小时且不越过当前账期，不续期。请求体的 now 不参与判断。
+
+Agent 在串行采样/队列写区间冻结截至真实、有效当期 counter sample 的所有输入，保存原始 inclusive cutoff 后才返回 prepared。它继续采样、保留队列，WS/HTTP 共用 offer 门控：允许 <=cutoff 发送/重放，暂留 >cutoff，沿用原背压。collect0 不因此打开。相同操作重启/重放返回原分界；prepared 不是账本 applied。
+
+D1 连续到达 cutoff 并通过当前凭据、owner/generation、租约、操作、账期和期限检查后，在同一事务中只设置 Task4 当前月 RX/TX 与 committed receipt，读回后才显示已应用。原始 counter baseline、日/终生累计、历史、速率、覆盖及其他账期保留。明确的当期校正使用 `correction+native-delta` 来源；未知历史仍是 null，明确 0 是已知值。committed/cancelled 决定由 Agent 持久确认后释放门控；到期释放后仍保留可对账身份。迟到取消不能回滚已提交操作，旧 ACK 不清新操作。控制状态每节点仅一行，保存当前/最近状态及高水位，8192 字节有界；它不是第二份统计账本。
 
 资源 `sample={sampledAt,elapsedMs,report,extra}`：sampledAt Unix ms；elapsedMs是真实单调采样间隔，>0；report 为标准数值字段的可用子集，采集失败省略该字段，不能伪0。extra可含：
 

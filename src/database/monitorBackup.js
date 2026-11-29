@@ -57,6 +57,8 @@ function validState(state) {
   if(mark!=null && (!object(mark) || !time(mark.sampledAt) || !Number.isSafeInteger(mark.pendingElapsedMs) || mark.pendingElapsedMs<0 ||
     !object(mark.report) || typeof mark.report.boot_id!=='string' || !mark.report.boot_id ||
     !counter(mark.report.net_rx_total) || !counter(mark.report.net_tx_total)))return false;
+  const correction=state.monthCorrection;
+  if(correction!=null && (!object(correction) || typeof correction.operationId!=='string' || !/^[1-9]\d{0,127}$/.test(correction.operationId) || !date(correction.periodStart)))return false;
   const m=state.migration;
   if(m!=null) {
     if(!object(m) || !['monitor','legacy'].includes(m.mode))return false;

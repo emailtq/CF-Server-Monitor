@@ -130,7 +130,7 @@
       <EditServerModal
         :trans="trans"
         :show="showEditModal"
-        :saving="editSaving"
+        :saving="editSaving || correctionStatusLoading"
         v-model:edit-form="editForm"
         :current-server-name="currentServerName"
         :settings="nodeSettings"
@@ -140,6 +140,8 @@
         @terminal-access="terminalServer = servers.find(server => server.id === editForm.id); showEditModal = false"
         :error="validationError"
         @save="saveEdit"
+        @refresh-correction="refreshEditCorrection"
+        @cancel-correction="cancelEditCorrection"
         @close="closeEditModal"
         @toggle-auto-update="handleAutoUpdateToggle"
       />
@@ -532,6 +534,7 @@ import { hasMultipleApiBases, getApiBases } from '../../utils/config.js'
 import { copyTextToClipboard } from '../../utils/clipboard.js'
 import { normalizeLanguagePreference, t, useTranslation } from '../../utils/i18n'
 import { PING_NODE_FIELDS } from '../../utils/pingNode.js'
+import { trafficCorrectionSubmission, trafficCorrectionDisplay } from '../../utils/trafficCorrection.js'
 
 import { AGENT_REPOSITORY, AGENT_INSTALL_REF, AGENT_RELEASE_URL } from '../../../shared/agentSource.js'
 import { normalizeDisplayMode, resolveDisplayMode } from '../../utils/displayMode.js'
@@ -927,6 +930,9 @@ const {
 } = useTurnstile()
 
 const editSaving = ref(false)
+const correctionStatusLoading = ref(false)
+const editCorrectionState = ref(null)
+const correctionSubmissions = new Map()
 const deleting = ref(false)
 const showEditModal = ref(false)
 const showBatchEditModal = ref(false)
@@ -1261,6 +1267,9 @@ const resetAdminContext = () => {
   showAutoUpdateWarning.value = false
   autoUpdatePendingEnable.value = false
   editForm.value = {}
+  correctionStatusLoading.value = false
+  editCorrectionState.value = null
+  correctionSubmissions.clear()
   batchEditForm.value = createBatchEditDefaults()
   batchEditEnabled.value = Object.fromEntries(Object.keys(createBatchEditDefaults()).map(field => [field, false]))
   saveResult.value = null
@@ -1976,6 +1985,52 @@ const openEditModal = (server) => {
   editForm.value = createEditFormFromServer(server)
   currentServerName.value = server.name || ''
   showEditModal.value = true
+  editCorrectionState.value = null
+  correctionSubmissions.delete(server.id)
+  refreshEditCorrection(true)
+}
+
+const refreshEditCorrection = async (opening = false) => {
+  const form = editForm.value, id = form.id, generation = siteGeneration.value
+  correctionStatusLoading.value = true
+  try {
+    const result = await adminApiForSite({ action: 'traffic_correction_status', serverId: id })
+    if (generation !== siteGeneration.value || editForm.value !== form || !showEditModal.value) return
+    if (result.error) throw new Error(getMessage(result.error) || result.error)
+    editCorrectionState.value = result.data
+    editForm.value.traffic_correction = trafficCorrectionDisplay(result.data)
+    if (opening && result.data.mode === 'native') editForm.value.rx_correction = editForm.value.tx_correction = ''
+  } catch (error) {
+    if (generation === siteGeneration.value && editForm.value === form && showEditModal.value) validationError.value = error.message
+  } finally {
+    if (generation === siteGeneration.value && editForm.value === form) correctionStatusLoading.value = false
+  }
+}
+
+const cancelEditCorrection = async () => {
+  const generation = siteGeneration.value, form = editForm.value, id = form.id
+  editSaving.value = true
+  try {
+    const result = await adminApiForSite({ action: 'traffic_correction_cancel', serverId: id, expectedOperationId: editCorrectionState.value.operation.operationId })
+    if (generation !== siteGeneration.value || editForm.value !== form || !showEditModal.value) return
+    if (result.error) throw new Error(getMessage(result.error) || result.error)
+    correctionSubmissions.delete(id)
+    editCorrectionState.value = result.data
+    editForm.value.traffic_correction = trafficCorrectionDisplay(result.data)
+  } catch (error) {
+    if (generation === siteGeneration.value) validationError.value = error.message
+  } finally {
+    if (generation === siteGeneration.value) editSaving.value = false
+  }
+}
+
+const submitNativeCorrection = async (form, state) => {
+  const submission = trafficCorrectionSubmission(form, state, correctionSubmissions.get(form.id))
+  if (!submission) return null
+  correctionSubmissions.set(form.id, submission)
+  const result = await adminApiForSite({ action: 'traffic_correction_submit', ...submission })
+  if (result.error) throw new Error(getMessage(result.error) || result.error)
+  return trafficCorrectionDisplay(result.data)
 }
 
 const openRenewModal = (server) => {
@@ -2075,7 +2130,7 @@ const buildEditPayloadFromForm = (form) => {
 
 const saveEdit = async () => {
   const generation = siteGeneration.value
-  if (editSaving.value) return
+  if (editSaving.value || correctionStatusLoading.value) return
   validationError.value = null
   validationField.value = ''
 
@@ -2127,10 +2182,14 @@ const saveEdit = async () => {
 
   editSaving.value = true
   try {
+    const native = showEditModal.value && editCorrectionState.value?.mode === 'native'
+    if (native) data.rx_correction = data.tx_correction = null
     const result = await adminApiForSite(data)
     if (generation !== siteGeneration.value) return
     if (!result.error) {
-      saveResult.value = { success: true, message: getMessage(result.data.message) || trans.value.serverEdited }
+      const correction = native ? await submitNativeCorrection(editForm.value, editCorrectionState.value) : null
+      if (generation !== siteGeneration.value) return
+      saveResult.value = { success: true, message: correction ? trans.value['correction_' + correction.status] : getMessage(result.data.message) || trans.value.serverEdited }
       cancelAutoUpdateWarning()
       showEditModal.value = false
       showRenewModal.value = false
@@ -2219,6 +2278,7 @@ const getCommonBatchValue = (forms, field, fallback) => {
 }
 
 const openBatchEditModal = () => {
+  correctionSubmissions.clear()
   validationError.value = null
   validationField.value = ''
   const selected = getSelectedServerRows()
@@ -2270,7 +2330,9 @@ const saveBatchEdit = async () => {
 
   try {
     let updated = 0
+    const corrections = []
     for (const server of selected) {
+      if (generation !== siteGeneration.value) return
       const form = createEditFormFromServer(server)
       for (const field of enabledFields) {
         form[field] = batchEditForm.value[field]
@@ -2280,18 +2342,35 @@ const saveBatchEdit = async () => {
         validationError.value = built.error
         return
       }
+      let correctionState = null
+      if (enabledFields.some(field => ['rx_correction', 'tx_correction'].includes(field))) {
+        const status = await adminApiForSite({ action: 'traffic_correction_status', serverId: server.id })
+        if (generation !== siteGeneration.value) return
+        if (status.error) throw new Error(getMessage(status.error) || status.error)
+        correctionState = status.data
+        if (correctionState.mode === 'native') {
+          built.payload.rx_correction = built.payload.tx_correction = null
+          if (!batchEditEnabled.value.rx_correction) form.rx_correction = ''
+          if (!batchEditEnabled.value.tx_correction) form.tx_correction = ''
+        }
+      }
       const result = await adminApiForSite(built.payload)
-    if (generation !== siteGeneration.value) return
+      if (generation !== siteGeneration.value) return
       if (result.error) {
         saveResult.value = { success: false, error: getMessage(result.error) || 'Fail' }
         return
       }
+      if (correctionState?.mode === 'native') {
+        const correction = await submitNativeCorrection(form, correctionState)
+        if (correction) corrections.push(`${server.name || server.id}: ${trans.value['correction_' + correction.status]}`)
+      }
+      if (generation !== siteGeneration.value) return
       updated += 1
     }
 
     saveResult.value = {
       success: true,
-      message: (trans.value.batchEditSuccess || 'Batch edit completed').replace('{count}', updated)
+      message: [(trans.value.batchEditSuccess || 'Batch edit completed').replace('{count}', updated), ...corrections].join(' · ')
     }
     selectedServers.value = []
     showBatchEditModal.value = false

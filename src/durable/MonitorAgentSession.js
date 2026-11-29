@@ -6,7 +6,8 @@ import { validatePingNode } from '../shared/pingNode.js';
 import { loadSiteSettings } from '../utils/settings.js';
 import { clearLatestReportUpdate } from '../utils/latestReportCache.js';
 import { parseAgentRpc, serializeAgentRpc, agentRpcErrorResponse, negotiateMonitorCapabilities } from '../shared/monitorAgentProtocol.js';
-import { ensureMonitorTelemetrySchema, recordMonitorBatch, recordMonitorStandard, recordMonitorLive, markMonitorLegacy, projectMonitorLatest, readMonitorLatest } from '../database/monitorTelemetry.js';
+import { ensureMonitorTelemetrySchema, recordMonitorBatch, recordMonitorStandard, recordMonitorLive, markMonitorLegacy, projectMonitorLatest, readMonitorLatest,
+  readMonitorCorrection, recordMonitorCorrectionPrepared, cancelMonitorTrafficCorrection } from '../database/monitorTelemetry.js';
 import { readMonitorReporting } from '../services/monitorReporting.js';
 import { acceptSshEvents, scheduleLoginDelivery } from '../services/loginEvents.js';
 import { evaluateTrafficAlert } from '../services/notification.js';
@@ -18,6 +19,8 @@ const OWNER_KEY = 'monitor-owner:';
 const LEASE_MS = 60000;
 const SSH_EVENTS = 'cf.ssh.events';
 const IMPLEMENTED = ['cf.report.batch','cf.ping.tasks','cf.reporting.configure',SSH_EVENTS].map(method=>({method,version:1}));
+const REPORTING_V2={method:'cf.reporting.configure',version:2};
+const correctionCapabilities=a=>a.reportingV2 && a.capabilities.some(c=>c.method==='cf.report.batch') && a.capabilities.some(c=>c.method==='cf.reporting.configure') ? [...a.capabilities,REPORTING_V2] : a.capabilities;
 const TEXT_FACTS = ['hostname','os','kernel','arch','virt','cpu_name','agent_version','ipv4','ipv6'];
 const REPORT_FIELDS = ['boot_id','iface','uptime','cpu','load','mem_total','mem_used','swap_total','swap_used','disk_total','disk_used','net_rx_total','net_tx_total','net_rx','net_tx','tcp','udp','procs'];
 const cleanText = value => typeof value === 'string' ? [...value].filter(c => !/[\p{Cc}<>"']/u.test(c)).slice(0,128).join('') : '';
@@ -231,14 +234,14 @@ export class MonitorAgentSession {
         this.host.state.acceptWebSocket(server,['monitor-agent']);
         server.serializeAttachment({kind:MONITOR_AGENT_KIND,serverId:owner.serverId,tokenVersion:owner.tokenVersion,
           credentialVersion:owner.credentialVersion,generation:owner.generation,authenticated:true,leaseUntil:checkedAt + LEASE_MS,
-          capabilities:[],tasks:tasks.assigned || [],taskRevision:tasks.revision,probeAvailability:availability,pending:{},standardStarted:false});
+          capabilities:[],reportingV2:request.headers.get('X-CFSM-Reporting-Version')==='2',tasks:tasks.assigned || [],taskRevision:tasks.revision,probeAvailability:availability,pending:{},standardStarted:false});
         if (!await this.host._scheduleAgentWssHourAlarm()) {this.close(server);return unavailable('node_authorization_alarm_unavailable');}
         // All upgrade awaits (including alarm/storage) precede a fresh token/owner/lease check.
         if (!await this.authorize(server,true,false)) return unavailable('node_token_invalid',401);
         if (tasks.wire) server.send(tasks.wire);
         // Optional headers report probe incompatibility; standard monitoring has no CF prerequisite.
         return new Response(null,{status:101,webSocket:client,headers:{'X-CFSM-Monitor-Probes':tasks.error || 'available',
-          'X-CFSM-Monitor-Task-Count':String(availability.count)}});
+          'X-CFSM-Monitor-Task-Count':String(availability.count),...(request.headers.get('X-CFSM-Reporting-Version')==='2'?{'X-CFSM-Reporting-Version':'2'}:{})}});
       });
     } catch (_) { return unavailable('node_session_unavailable'); }
   }
@@ -262,7 +265,7 @@ export class MonitorAgentSession {
       if (!await this.authorize(ws)) return;
       const attachment = ws.deserializeAttachment();
       let rpc;
-      try { rpc = parseAgentRpc(raw,{implemented:IMPLEMENTED,negotiated:attachment.capabilities,...(attachment.pending?.[JSON.parse(raw).id] ? {expectedResponse:attachment.pending[JSON.parse(raw).id]} : {})}); }
+      try { const job=attachment.pending?.[JSON.parse(raw).id];rpc = parseAgentRpc(raw,{implemented:[...IMPLEMENTED,REPORTING_V2],negotiated:correctionCapabilities(attachment),...(job ? {expectedResponse:job,expectedCorrection:job.trafficCorrection} : {})}); }
       catch (error) {
         const response = agentRpcErrorResponse(error);
         if (response) ws.send(JSON.stringify(response));
@@ -274,6 +277,31 @@ export class MonitorAgentSession {
         const job=attachment.pending?.[rpc.id];
         const pending = {...attachment.pending}; delete pending[rpc.id];
         ws.serializeAttachment({...ws.deserializeAttachment(),pending});
+        if(job?.version===2) {
+          if(job.trafficCorrection.action==='prepare' && (rpc.error || rpc.result?.persisted===false) && await this.authorize(ws,true,false)) {
+            const current=await readMonitorCorrection(this.host.env.DB,attachment.serverId);
+            if(current?.operationId===job.trafficCorrection.operationId && ['queued','prepared'].includes(current.status)) {
+              await cancelMonitorTrafficCorrection(this.host.env.DB,attachment.serverId,{expectedOperationId:current.operationId,reason:'agent_rejected'});
+              await this.dispatchCorrection(ws);
+            }
+            return;
+          }
+          if(rpc.result?.persisted===true && rpc.result.revision===job.revision && await this.authorize(ws,true,false)) {
+            const result=rpc.result.trafficCorrection;
+            if(result.status==='prepared') {
+              try {await recordMonitorCorrectionPrepared(this.host.env,attachment,await this.batchSession(attachment,ws),{...result,...result.cutoff});}
+              catch(error) {if(!['monitor_correction_conflict','monitor_correction_expired','monitor_correction_period_expired'].includes(error.code))throw error;}
+            } else {
+              const current=await readMonitorCorrection(this.host.env.DB,attachment.serverId);
+              if(current?.operationId===result.operationId && current.status===result.status && (!current.cutoff || JSON.stringify(current.cutoff)===JSON.stringify(result.cutoff))) {
+                const owner={...this.owners.get(attachment.serverId),correctionAcknowledged:{operationId:current.operationId,status:current.status}};
+                await this.host.state.storage.put(OWNER_KEY+owner.serverId,owner);this.owners.set(owner.serverId,owner);
+              }
+            }
+            await this.dispatchCorrection(ws);
+          }
+          return;
+        }
         if (rpc.result?.persisted === true && rpc.result.revision === job?.revision &&
             (rpc.method !== 'cf.ping.tasks' || rpc.result.taskCount === job.taskCount) &&
             (rpc.method !== 'cf.reporting.configure' || rpc.result.correctionApplied === false) &&
@@ -297,7 +325,7 @@ export class MonitorAgentSession {
           else this.standardHeld.delete(attachment.serverId);
         }
         ws.serializeAttachment({...ws.deserializeAttachment(),capabilities:accepted});
-        const owner={...this.owners.get(attachment.serverId),capabilities:accepted,
+        const owner={...this.owners.get(attachment.serverId),capabilities:accepted,reportingV2:attachment.reportingV2,
           previousCF:batchSelected ? this.owners.get(attachment.serverId).previousCF : false};
         await this.host.state.storage.put(OWNER_KEY+owner.serverId,owner);this.owners.set(owner.serverId,owner);
         if (accepted.some(c=>c.method === SSH_EVENTS) && !await this.authorize(ws,true,false)) return;
@@ -313,6 +341,7 @@ export class MonitorAgentSession {
           const ack=await recordMonitorBatch(this.host.env,attachment,await this.batchSession(attachment,ws),raw);
           this.evaluateTraffic(attachment.serverId);
           ws.send(serializeAgentRpc({kind:'response',id:rpc.id,result:ack},{senderRole:'hub',receiverRole:'agent',implemented:IMPLEMENTED,negotiated:attachment.capabilities,expectedResponse:{id:rpc.id,method:rpc.method}}));
+          await this.dispatchCorrection(ws);
         } catch (error) {ws.send(JSON.stringify(batchFailure(error,rpc).body));}
         return;
       }
@@ -510,9 +539,10 @@ export class MonitorAgentSession {
   sendControl(ws,method,params) {
     const a=ws.deserializeAttachment(),id=`${method}:${crypto.randomUUID()}`;
     let raw;
-    try {raw=serializeAgentRpc({method,id,params},{senderRole:'hub',receiverRole:'agent',implemented:IMPLEMENTED,negotiated:a.capabilities});}
+    try {raw=serializeAgentRpc({method,id,params},{senderRole:'hub',receiverRole:'agent',implemented:[...IMPLEMENTED,REPORTING_V2],negotiated:correctionCapabilities(a)});}
     catch(error) {if(error.code === -32600) this.close(ws,'Monitor configuration exceeds 64 KiB');throw error;}
-    const pending={...a.pending,[id]:{id,method,revision:params.revision,taskCount:params.tasks?.length,persistent:params.persistent}};
+    const pending=Object.fromEntries(Object.entries(a.pending || {}).filter(([id,p])=>p.version!==2 || p.sentAt>Date.now()-10000));
+    pending[id]={id,method,version:params.version,revision:params.revision,taskCount:params.tasks?.length,persistent:params.persistent,trafficCorrection:params.trafficCorrection,sentAt:Date.now()};
     if(Object.keys(pending).length>16) throw new Error('Node configuration responses unavailable');
     ws.serializeAttachment({...a,pending});ws.send(raw);
   }
@@ -527,6 +557,30 @@ export class MonitorAgentSession {
     if(!await this.authorize(ws,true,false)) return;
     this.sendControl(ws,'cf.reporting.configure',params);
     ws.serializeAttachment({...ws.deserializeAttachment(),monitorActive:active,hintExpiresAt:params.transient.expiresAt});
+    await this.dispatchCorrection(ws,params);
+  }
+
+  async dispatchCorrection(ws,reporting=null) {
+    const a=ws.deserializeAttachment();
+    if(!a.reportingV2 || !correctionCapabilities(a).some(c=>c.method==='cf.reporting.configure' && c.version===2))return;
+    let operation=await readMonitorCorrection(this.host.env.DB,a.serverId);
+    if(!operation)return;
+    if(['queued','prepared'].includes(operation.status) && Date.now()>=operation.expiresAt) {
+      operation=await cancelMonitorTrafficCorrection(this.host.env.DB,a.serverId,{expectedOperationId:operation.operationId,reason:'expired'});
+    }
+    const action=['queued','prepared'].includes(operation.status)?'prepare':operation.status;
+    if(!['prepare','committed','cancelled'].includes(action))return;
+    // A prepared response is not polled while its cutoff is still in transit.
+    if(operation.status==='prepared')return;
+    const acknowledged=this.owners.get(a.serverId)?.correctionAcknowledged;
+    if(acknowledged?.operationId===operation.operationId && acknowledged.status===operation.status)return;
+    if(Object.values(a.pending || {}).some(p=>p.version===2 && p.trafficCorrection?.operationId===operation.operationId && p.trafficCorrection.action===action && p.sentAt>Date.now()-10000))return;
+    const params=reporting || await readMonitorReporting(this.host.env.DB,a.serverId,a.capabilities.some(c=>c.method===SSH_EVENTS));
+    if(!params || !await this.authorize(ws,true,false))return;
+    const trafficCorrection=Object.fromEntries(['operationId','rxGB','txGB','periodStart','expiresAt'].map(key=>[key,operation[key]]));
+    trafficCorrection.action=action;
+    if(action!=='prepare' && operation.cutoff)trafficCorrection.cutoff=operation.cutoff;
+    this.sendControl(ws,'cf.reporting.configure',{version:2,revision:params.revision,persistent:params.persistent,trafficCorrection});
   }
 
   async refreshActivity(realtimeState=null) {
@@ -566,6 +620,8 @@ export class MonitorAgentSession {
         if(rpc.method !== 'cf.report.batch') return unavailable('monitor_invalid_batch',400);
         const input=this.inputs.get(principal.serverId);if(input)delete input.liveCheckpoint;
         const ack=await recordMonitorBatch(this.host.env,principal,await this.batchSession(owner),raw);
+        const live=this.sockets().find(ws=>{const a=ws.deserializeAttachment();return a.serverId===principal.serverId&&a.generation===owner.generation;});
+        if(live)await this.dispatchCorrection(live);
         this.evaluateTraffic(principal.serverId);
         return new Response(serializeAgentRpc({kind:'response',id:rpc.id,result:ack},{senderRole:'hub',receiverRole:'agent',implemented:IMPLEMENTED,negotiated:owner.capabilities,expectedResponse:{id:rpc.id,method:rpc.method}}),
           {headers:{'Content-Type':'application/json','Cache-Control':'no-store'}});

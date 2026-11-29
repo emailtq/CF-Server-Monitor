@@ -202,6 +202,18 @@ function correction(value) {
   }
 }
 
+function correctionV2(value,result=false) {
+  const state=result ? 'status' : 'action';
+  check(exact(value,['operationId','rxGB','txGB','periodStart','expiresAt',state],['cutoff']));
+  correction({rxGB:value.rxGB,txGB:value.txGB});
+  check(text(value.operationId,/^[1-9]\d{0,127}$/) && text(value.periodStart,/^\d{4}-\d{2}-\d{2}$/) &&
+    !Number.isNaN(Date.parse(value.periodStart+'T00:00:00Z')) && new Date(value.periodStart+'T00:00:00Z').toISOString().slice(0,10)===value.periodStart && time(value.expiresAt));
+  check((result ? ['prepared','committed','cancelled'] : ['prepare','committed','cancelled']).includes(value[state]));
+  if(value.cutoff!==undefined)check(exact(value.cutoff,['stream','sequence']) && text(value.cutoff.stream,/^[A-Za-z0-9_-]{1,128}$/) && integer(value.cutoff.sequence,1));
+  if(value[state]==='committed' || result && value.status==='prepared')check(value.cutoff!==undefined);
+  if(!result && value.action==='prepare')check(value.cutoff===undefined);
+}
+
 function reportingConfig(params) {
   check(exact(params, ['version', 'revision', 'persistent'], ['transient', 'trafficCorrection']) && text(params.revision, /^[a-f0-9]{32}$/));
   const p = params.persistent;
@@ -217,7 +229,8 @@ function reportingConfig(params) {
     if (t.idleBatchIntervalSeconds !== undefined) check(wholeNumber(t.idleBatchIntervalSeconds, 60));
     if (t.expiresAt !== undefined) check(time(t.expiresAt));
   }
-  if (params.trafficCorrection !== undefined) correction(params.trafficCorrection);
+  if(params.version===2)correctionV2(params.trafficCorrection);
+  else if (params.trafficCorrection !== undefined) correction(params.trafficCorrection);
 }
 
 function cfTasks(params) {
@@ -241,13 +254,14 @@ function ssh(params) {
   }
 }
 
-function validateVersion(value) {
+function validateVersion(value,method) {
   check(object(value) && integer(value.version));
+  if(method==='cf.reporting.configure' && value.version===2)return;
   if (value.version !== 1) fail(-32002);
 }
 
 function cfParams(method, params, tokens) {
-  validateVersion(params);
+  validateVersion(params,method);
   switch (method) {
     case 'cf.capabilities': check(exact(params, ['version', 'supports'])); capabilities(params.supports); break;
     case 'cf.report.batch': batch(params, tokens); break;
@@ -258,7 +272,7 @@ function cfParams(method, params, tokens) {
 }
 
 function cfResult(method, result, context) {
-  validateVersion(result);
+  validateVersion(result,method);
   switch (method) {
     case 'cf.capabilities': {
       check(exact(result, ['version', 'accepted', 'limits', 'fallbackPath']));
@@ -275,6 +289,14 @@ function cfResult(method, result, context) {
       check(exact(result, ['version', 'stream', 'accepted', 'durableThrough']) && text(result.stream, /^[A-Za-z0-9_-]{1,128}$/) && exact(result.accepted, ['from', 'to']) && integer(result.accepted.from, 1) && result.accepted.from === result.accepted.to && integer(result.durableThrough, result.accepted.to));
       break;
     case 'cf.reporting.configure':
+      if(result.version===2) {
+        check(exact(result,['version','revision','persisted','trafficCorrection']) && text(result.revision,/^[a-f0-9]{32}$/) && typeof result.persisted==='boolean');
+        correctionV2(result.trafficCorrection,true);
+        if(context.expectedCorrection)for(const key of ['operationId','rxGB','txGB','periodStart','expiresAt','cutoff']) {
+          if(context.expectedCorrection[key]!==undefined)check(JSON.stringify(result.trafficCorrection[key])===JSON.stringify(context.expectedCorrection[key]));
+        }
+        break;
+      }
       check(exact(result, ['version', 'revision', 'persisted', 'correctionApplied']) && text(result.revision, /^[a-f0-9]{32}$/) && typeof result.persisted === 'boolean' && typeof result.correctionApplied === 'boolean');
       break;
     case 'cf.ping.tasks':
@@ -300,14 +322,14 @@ function assertRoute(method, context, response = false) {
   if (channel !== 'monitor' || !pair || senderRole !== pair[response ? 1 : 0] || receiverRole !== pair[response ? 0 : 1]) fail(-32600);
 }
 
-function isImplementedAndNegotiated(method, context) {
-  const matches = list => Array.isArray(list) && list.some(item => item.method === method && item.version === 1);
+function isImplementedAndNegotiated(method, context,version=1) {
+  const matches = list => Array.isArray(list) && list.some(item => item.method === method && item.version === version);
   return matches(context.implemented) && matches(context.negotiated);
 }
 
-function assertImplemented(method, context) {
+function assertImplemented(method, context,version=1) {
   if (!REQUEST_ROLES[method] || method === 'cf.capabilities') return;
-  if (!isImplementedAndNegotiated(method, context)) fail(-32601);
+  if (!isImplementedAndNegotiated(method, context,version)) fail(version===2 ? -32002 : -32601);
 }
 
 /** Trusted context comes from the authenticated route/socket, never from params. */
@@ -344,11 +366,12 @@ export function parseAgentRpc(raw, context = {}) {
       return { kind: 'notification', method, known: false };
     }
     assertRoute(method, context, response);
+    if(method==='cf.reporting.configure' && (response ? frame.result : frame.params)?.version===2 && !isImplementedAndNegotiated(method,context,2))fail(-32002);
     sensitiveFields(response ? frame.result || frame.error : frame.params, method === 'cf.terminal.open');
     if (response) {
       if (Object.hasOwn(frame, 'result')) cfResult(method, frame.result, context);
       else check(exact(frame.error, ['code', 'message']) && integer(frame.error.code, -32768, -32000) && typeof frame.error.message === 'string' && frame.error.message.length <= 128 && !/[\x00-\x1f\x7f]/.test(frame.error.message));
-      assertImplemented(method, context);
+      assertImplemented(method, context,frame.result?.version ?? context.expectedResponse?.version ?? 1);
       return { kind: 'response', method, known: true, id: frame.id, ...(Object.hasOwn(frame, 'result') ? { result: frame.result } : { error: frame.error }) };
     }
     const rpc = { kind: hasId ? 'request' : 'notification', method, known: true, params: frame.params === undefined ? null : frame.params };
@@ -371,7 +394,7 @@ export function parseAgentRpc(raw, context = {}) {
           const type = method.slice(12) === 'credit' ? 'ack' : method.slice(12);
           try { parseTerminalControl(JSON.stringify({ ...params, type }), context.senderRole); } catch { fail(); }
         } else cfParams(method, rpc.params, tokens);
-        assertImplemented(method, context);
+        assertImplemented(method, context,rpc.params?.version ?? 1);
     }
     return rpc;
   } catch (error) {

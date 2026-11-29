@@ -35,6 +35,8 @@ import { handleMonitorThemeAdmin } from './monitorThemeAdmin.js';
 import { exportMonitorThemes, importMonitorThemes } from '../services/monitorThemes.js';
 import { validMonitorThemeBackup } from '../shared/monitorThemes.js';
 import { exportMonitorMetadata, importMonitorMetadata, validMonitorMetadata } from '../database/monitorBackup.js';
+import { handleMonitorTrafficCorrection } from '../services/monitorTrafficCorrection.js';
+import { readMonitorLatest } from '../database/monitorTelemetry.js';
 
 const PING_NODE_FIELDS = ['custom_ct', 'custom_cu', 'custom_cm', 'custom_bd', 'node_1', 'node_2', 'node_3', 'node_4'];
 const THEME_PREVIEW_AUTH_COOKIE = 'cfsm_theme_preview_auth';
@@ -1035,6 +1037,11 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
 export async function executeAdminAction({request,env,sys,data,loadFullSettings=null,ctx=null,nativePatch=null}) {
   const nodeCredentialAction=['node_read_install','node_reset_token','node_prepare_registration'].includes(data.action);
   try {
+    if(['traffic_correction_status','traffic_correction_submit','traffic_correction_cancel'].includes(data.action)) {
+      const result=await handleMonitorTrafficCorrection(env,data,request,sys);
+      if(data.action!=='traffic_correction_status')scheduleAgentConfigChanged(env,ctx,data.serverId);
+      return createSuccessResponse(result,{'Cache-Control':'no-store'});
+    }
     if (data.action?.startsWith('latency_')) {
       const actions = { latency_list: 'reconcile', latency_save: 'save', latency_node: 'node', latency_order: 'order', latency_delete: 'delete' };
       if (!actions[data.action]) return createBadRequestResponse('invalidAction');
@@ -1429,6 +1436,8 @@ export async function executeAdminAction({request,env,sys,data,loadFullSettings=
       if (safeRx === undefined || safeTx === undefined) {
         return createBadRequestResponse('invalidTrafficCorrection');
       }
+      const nativeCorrection=!nativePatch && !!(await readMonitorLatest(env.DB,[id])).get(id);
+      if(nativeCorrection && (safeRx!==null || safeTx!==null))return createBadRequestResponse('monitor_correction_use_submission');
 
       const billingData = normalizeServerBillingData({
         price,
@@ -1450,7 +1459,7 @@ export async function executeAdminAction({request,env,sys,data,loadFullSettings=
           if(typeof data.public_remark!=='string'||data.public_remark.length>500)return createBadRequestResponse('invalidPublicRemark');
           values.public_remark=data.public_remark;
         }
-        const entries=Object.entries(values).filter(([key])=>!nativePatch||Object.hasOwn(nativePatch,key));
+        const entries=Object.entries(values).filter(([key])=>(!nativePatch||Object.hasOwn(nativePatch,key)) && (!nativeCorrection || !['rx_correction','tx_correction'].includes(key)));
         if(entries.length) {
           const statements=[env.DB.prepare(`UPDATE servers SET ${entries.map(([key])=>`"${key}" = ?`).join(', ')} WHERE id = ?`).bind(...entries.map(([key,value])=>nativePatch?nativePatch[key]:value),id)];
           if(!nativePatch||Object.hasOwn(nativePatch,'reset_day'))statements.push(prepareMonitorReporting(env.DB,id,normalizedAgentConfig,networkInterfaces.value));

@@ -37,3 +37,21 @@ test('backend reporting excludes remote consent/correction and ignores mismatche
   assert.equal(job.params.trafficCorrection,undefined);
   assert.ok(!('terminalEnabled' in job.params.persistent));assert.ok(!('autoUpdate' in job.params.persistent));
 });
+
+test('native reporting does not clear or claim a pending legacy correction',async t=>{
+  const h=await createMonitorRuntimeFixture(t);
+  await h.db.prepare('UPDATE servers SET rx_correction=?,tx_correction=? WHERE id=?').bind(0,null,'node-a').run();
+  await h.db.batch([prepareMonitorReporting(h.db,'node-a',{collect_interval:2,report_interval:60,wss_report_interval:2,reset_day:1,connection_mode:'auto'},'')]);
+  const desired=await readMonitorReporting(h.db,'node-a');
+  assert.equal(desired.trafficCorrection,undefined);
+  const peer=await h.socket();
+  send(peer,'cf.capabilities',{version:1,supports:['cf.report.batch','cf.reporting.configure'].map(method=>({method,version:1}))},'cap');
+  await until(()=>frames(peer).some(f=>f.method==='cf.reporting.configure'));
+  const job=frames(peer).find(f=>f.method==='cf.reporting.configure');
+  peer.ws.send(JSON.stringify({jsonrpc:'2.0',id:job.id,result:{version:1,revision:job.params.revision,persisted:true,correctionApplied:false}}));
+  await until(async()=>!Object.keys((await h.snapshot()).attachments[0].pending).length);
+  const row=await h.db.prepare('SELECT rx_correction,tx_correction FROM servers WHERE id=?').bind('node-a').first();
+  assert.equal(row.rx_correction,0);
+  assert.equal(row.tx_correction,null);
+  assert.equal((await h.snapshot()).owners[0][1].reportingApplied.correctionApplied,false);
+});

@@ -34,9 +34,22 @@ export async function ensureMonitorTelemetrySchema(db) {
       server_id TEXT NOT NULL, hour_start INTEGER NOT NULL, revision INTEGER NOT NULL,
       payload BLOB NOT NULL CHECK(length(payload)<=${MONITOR_BUCKET_BYTES}),
       PRIMARY KEY(server_id,hour_start)
-    ) WITHOUT ROWID`)
+    ) WITHOUT ROWID`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS monitor_traffic_corrections (
+      server_id TEXT PRIMARY KEY, revision INTEGER NOT NULL CHECK(revision>0), token_version INTEGER NOT NULL,
+      operation TEXT NOT NULL CHECK(length(CAST(operation AS BLOB))<=8192), admin_session TEXT
+    )`),
+    // Every management entry point invalidates the old calendar in its own transaction.
+    db.prepare(`CREATE TRIGGER IF NOT EXISTS monitor_correction_calendar_changed AFTER UPDATE OF reset_day ON servers
+      WHEN OLD.reset_day IS NOT NEW.reset_day BEGIN
+        UPDATE monitor_traffic_corrections SET revision=revision+1,
+          operation=json_set(operation,'$.status','cancelled','$.reason','calendar_changed')
+          WHERE server_id=NEW.id AND json_extract(operation,'$.status') IN ('queued','prepared');
+      END`)
   ]);
   if (results.some(r=>!r.success)) throw new Error('Monitor telemetry schema unavailable');
+  const correctionColumns=(await db.prepare('PRAGMA table_info(monitor_traffic_corrections)').all()).results;
+  if(!correctionColumns.some(column=>column.name==='admin_session'))await db.prepare('ALTER TABLE monitor_traffic_corrections ADD COLUMN admin_session TEXT').run();
   const columns = (await db.prepare('PRAGMA table_info(monitor_telemetry_buckets)').all()).results;
   if (!columns.find(c=>c.name==='max_ts')?.pk) {
     // A single SQLite transaction migrates already ACKed data, including every fragment, before publishing the layout.
@@ -55,6 +68,144 @@ export async function ensureMonitorTelemetrySchema(db) {
 }
 
 const error = (code,message,expected) => {throw new MonitorTelemetryError(code,message,expected);};
+
+function correctionAmount(value) {
+  if (typeof value!=='string' || value.length>64 || !/^\d+(?:\.\d+)?$/.test(value)) error('monitor_correction_invalid','Invalid correction amount');
+  const [whole,fraction='']=value.split('.'), scale=10n**BigInt(fraction.length);
+  const numerator=BigInt(whole)*scale+BigInt(fraction || '0');
+  if(numerator>1000000n*scale)error('monitor_correction_invalid','Invalid correction amount');
+  return String(numerator*1073741824n/scale);
+}
+
+async function correctionRow(db,serverId) {
+  return db.prepare('SELECT * FROM monitor_traffic_corrections WHERE server_id=?').bind(serverId).first();
+}
+
+export async function readMonitorCorrection(db,serverId) {
+  const row=await correctionRow(db,serverId);
+  if(!row)return null;
+  const token=await db.prepare('SELECT token_version FROM terminal_nodes WHERE server_id=?').bind(serverId).first();
+  return token?.token_version===row.token_version ? JSON.parse(row.operation) : null;
+}
+
+function correctionWrite(db,serverId,row,operation,tokenVersion,leaseUntil) {
+  if(operation.status==='committed' && Date.now()>=operation.expiresAt)error('monitor_correction_expired','Correction expired before commit');
+  return db.prepare(`INSERT INTO monitor_traffic_corrections(server_id,revision,token_version,operation,admin_session)
+    VALUES(?,CASE WHEN COALESCE((SELECT revision FROM monitor_traffic_corrections WHERE server_id=?),0)=?
+      AND EXISTS(SELECT 1 FROM terminal_nodes n JOIN servers s ON n.server_id=s.id WHERE n.server_id=? AND n.token_version=? ${operation.status==='cancelled' ? '' : 'AND s.reset_day IS ?'})
+      ${operation.status==='committed' ? "AND ? > CAST(unixepoch('subsec')*1000 AS INTEGER)" : ''}
+      THEN ? ELSE 0 END,?,?,?) ON CONFLICT(server_id) DO UPDATE SET revision=excluded.revision,token_version=excluded.token_version,operation=excluded.operation,admin_session=excluded.admin_session`)
+    .bind(serverId,serverId,row?.revision || 0,serverId,tokenVersion,...(operation.status==='cancelled'?[]:[operation.resetDay]),...(operation.status==='committed'?[Math.min(operation.expiresAt,leaseUntil)]:[]),(row?.revision || 0)+1,tokenVersion,JSON.stringify(operation),row?.admin_session ?? null);
+}
+
+function correctionAdminCheck(db,row) {
+  const owner=row?.admin_session ? JSON.parse(row.admin_session):null;
+  return db.prepare(`SELECT EXISTS(SELECT 1 FROM terminal_auth_sessions WHERE jti=? AND expires_at=?
+    AND revoked_at IS NULL AND expires_at>unixepoch()) AS valid`).bind(owner?.jti ?? '',owner?.exp ?? 0);
+}
+
+function correctionAdminGuard(db,row) {
+  const owner=row?.admin_session ? JSON.parse(row.admin_session):null;
+  return db.prepare(`SELECT CASE WHEN EXISTS(SELECT 1 FROM terminal_auth_sessions WHERE jti=? AND expires_at=?
+    AND revoked_at IS NULL AND expires_at>unixepoch()) THEN 1 ELSE json_extract('{}','monitor_correction_admin_denied') END`).bind(owner?.jti ?? '',owner?.exp ?? 0);
+}
+
+/** Admin authentication is performed by the existing CF admin route; no request clock is accepted. */
+export async function reserveMonitorTrafficCorrection(db,serverId,input,statements=[],adminPrincipal=null) {
+  const {requestId,expectedOperationId,rxGB='0',txGB='0'}=input;
+  correctionAmount(rxGB);correctionAmount(txGB);
+  if(typeof requestId!=='string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(requestId) || typeof expectedOperationId!=='string' || !/^(?:0|[1-9]\d{0,127})$/.test(expectedOperationId))error('monitor_correction_invalid','Invalid correction identity');
+  const server=await db.prepare('SELECT s.reset_day,n.token_version FROM servers s JOIN terminal_nodes n ON s.id=n.server_id WHERE s.id=?').bind(serverId).first();
+  if(!server)error('monitor_authority_denied','Node authority unavailable');
+  const row=await correctionRow(db,serverId), previous=row && row.token_version===server.token_version ? JSON.parse(row.operation) : null;
+  if(previous?.requestId===requestId) {
+    if(previous.expectedOperationId!==expectedOperationId || previous.rxGB!==rxGB || previous.txGB!==txGB)error('monitor_correction_conflict','Correction submission conflict');
+    return previous;
+  }
+  if(previous?.previousRequestId===requestId)error('monitor_correction_conflict','Correction submission was replaced');
+  if(expectedOperationId!==(previous?.operationId || '0'))error('monitor_correction_conflict','Correction version conflict');
+  const now=Date.now(),calendar={resetDay:server.reset_day ?? 1},periodStart=trafficCalendar(now,calendar).monthStart;
+  let expiresAt=now+3600000;
+  if(trafficCalendar(expiresAt,calendar).monthStart!==periodStart) {
+    let lower=now,upper=expiresAt;
+    while(upper-lower>1) {const middle=Math.floor((lower+upper)/2);if(trafficCalendar(middle,calendar).monthStart===periodStart)lower=middle;else upper=middle;}
+    expiresAt=upper;
+  }
+  const operationId=String(BigInt(previous?.operationId || '0')+1n);
+  if(operationId.length>128)error('monitor_correction_invalid','Correction sequence exhausted');
+  const operation={operationId,requestId,expectedOperationId,
+    rxGB,txGB,periodStart,expiresAt,resetDay:server.reset_day ?? null,status:'queued',acceptedAt:now,
+    ...(previous ? {previousRequestId:previous.requestId,recent:Object.fromEntries(Object.entries({...previous,status:previous.status==='prepared'||previous.status==='queued'?'cancelled':previous.status}).filter(([key])=>!['recent','previousRequestId'].includes(key)))} : {})};
+  await db.batch([correctionWrite(db,serverId,{...row,admin_session:adminPrincipal ? JSON.stringify({jti:adminPrincipal.jti,exp:adminPrincipal.exp}):null},operation,server.token_version),...statements]);
+  return operation;
+}
+
+export async function cancelMonitorTrafficCorrection(db,serverId,{expectedOperationId,reason='cancelled'},statements=[]) {
+  const row=await correctionRow(db,serverId),operation=row && JSON.parse(row.operation);
+  if(!operation || operation.operationId!==expectedOperationId)error('monitor_correction_conflict','Correction version conflict');
+  await authority(db,{serverId,tokenVersion:row.token_version});
+  if(['committed','cancelled'].includes(operation.status))return operation;
+  const next={...operation,status:'cancelled',reason};
+  await db.batch([correctionWrite(db,serverId,row,next,row.token_version),...statements]);
+  return next;
+}
+
+function validCorrection(operation,supplied,session) {
+  if(!operation || operation.operationId!==supplied.operationId || operation.rxGB!==supplied.rxGB || operation.txGB!==supplied.txGB || operation.expiresAt!==supplied.expiresAt)error('monitor_correction_conflict','Correction operation conflict');
+  if(operation.periodStart!==supplied.periodStart || operation.periodStart!==trafficCalendar(Date.now(),session.calendar).monthStart || (session.calendar?.resetDay ?? 1)!==(operation.resetDay ?? 1))error('monitor_correction_period_expired','Correction period changed');
+  if(Date.now()>=operation.expiresAt)error('monitor_correction_expired','Correction expired');
+}
+
+function applyCorrectionAtCutoff(state,operation,params,calendar) {
+  const last=params.samples.at(-1),traffic=state.traffic;
+  if(!last || !standardCounters(last.report) || traffic?.observedAt!==last.sampledAt || traffic.epoch!==last.report.boot_id ||
+    traffic.monthStart!==operation.periodStart || trafficCalendar(last.sampledAt,calendar).monthStart!==operation.periodStart || last.sampledAt> Date.now())error('monitor_correction_cutoff_invalid','Correction cutoff has no current counter sample');
+  state.traffic={...traffic,monthRx:correctionAmount(operation.rxGB),monthTx:correctionAmount(operation.txGB)};
+  state.monthCorrection={operationId:operation.operationId,periodStart:operation.periodStart};
+  return {...operation,status:'committed',committedAt:Date.now()};
+}
+
+export async function recordMonitorCorrectionPrepared(env,principal,session,supplied) {
+  await guard(principal,session);await authority(env.DB,principal);
+  const db=env.DB,row=await correctionRow(db,principal.serverId),operation=row && JSON.parse(row.operation);
+  if(row?.token_version!==principal.tokenVersion)error('monitor_authority_denied','Node authority unavailable');
+  const node=await db.prepare('SELECT * FROM monitor_telemetry_nodes WHERE server_id=?').bind(principal.serverId).first();
+  if(node && (node.token_version!==principal.tokenVersion || node.generation>session.generation))error('monitor_authority_denied','Node authority unavailable');
+  const cutoff={stream:supplied.stream,sequence:supplied.sequence};
+  if(operation?.status==='committed' && operation.operationId===supplied.operationId && JSON.stringify(operation.cutoff)===JSON.stringify(cutoff) && operation.rxGB===supplied.rxGB && operation.txGB===supplied.txGB && operation.periodStart===supplied.periodStart && operation.expiresAt===supplied.expiresAt)return operation;
+  validCorrection(operation,supplied,session);
+  if(!['queued','prepared'].includes(operation.status))error('monitor_correction_conflict','Correction is terminal');
+  if(!Number.isSafeInteger(cutoff.sequence) || cutoff.sequence<1 || node?.active_stream && (node.active_stream!==cutoff.stream || cutoff.sequence<node.durable_through) || operation.cutoff && JSON.stringify(operation.cutoff)!==JSON.stringify(cutoff))error('monitor_correction_cutoff_invalid','Correction cutoff unavailable');
+  let next={...operation,status:'prepared',cutoff};
+  const writes=[];
+  if(node?.active_stream===cutoff.stream && cutoff.sequence===node.durable_through) {
+    const receipt=await db.prepare('SELECT params FROM monitor_telemetry_receipts WHERE server_id=? AND token_version=? AND stream=? AND sequence=?').bind(principal.serverId,principal.tokenVersion,cutoff.stream,cutoff.sequence).first();
+    if(!receipt)error('monitor_correction_cutoff_invalid','Correction cutoff unavailable');
+    const state=JSON.parse(node.state),{params}=parseMonitorBatch('{"jsonrpc":"2.0","method":"cf.report.batch","id":"correction-readback","params":'+await monitorReceiptText(receipt.params)+'}');
+    next=applyCorrectionAtCutoff(state,next,params,session.calendar);
+    writes.push(db.prepare('UPDATE monitor_telemetry_nodes SET state=?,revision=revision+1,generation=? WHERE server_id=? AND revision=?').bind(JSON.stringify(state),session.generation,principal.serverId,node.revision));
+  }
+  await guard(principal,session);validCorrection(operation,supplied,session);
+  writes.unshift(db.prepare(`SELECT CASE WHEN COALESCE((SELECT revision FROM monitor_telemetry_nodes WHERE server_id=?),0)=? THEN 1 ELSE json('correction node conflict') END`).bind(principal.serverId,node?.revision || 0));
+  writes.push(correctionWrite(db,principal.serverId,row,next,principal.tokenVersion,session.leaseUntil));
+  if(next.status==='committed')writes.push(correctionAdminGuard(db,row));
+  try {await db.batch(writes);} catch(failure) {
+    if(next.status==='committed' && failure.message?.includes('monitor_correction_admin_denied') && !(await correctionAdminCheck(db,row).first()).valid)
+      return cancelMonitorTrafficCorrection(db,principal.serverId,{expectedOperationId:operation.operationId,reason:'admin_expired'});
+    throw failure;
+  }
+  await guard(principal,session);await authority(db,principal);
+  const persisted=await readMonitorCorrection(db,principal.serverId);
+  if(persisted?.operationId!==next.operationId || persisted.status!==next.status)error('monitor_correction_conflict','Correction readback changed');
+  if(persisted.status==='committed')await verifyCorrectionReadback(db,principal.serverId,persisted);
+  clearTelemetryCaches();return persisted;
+}
+
+async function verifyCorrectionReadback(db,serverId,operation) {
+  const node=await db.prepare('SELECT * FROM monitor_telemetry_nodes WHERE server_id=?').bind(serverId).first(),state=node && JSON.parse(node.state);
+  if(state?.monthCorrection?.operationId!==operation.operationId || state.traffic?.monthStart!==operation.periodStart ||
+      node.durable_through===operation.cutoff.sequence && (state.traffic.monthRx!==correctionAmount(operation.rxGB) || state.traffic.monthTx!==correctionAmount(operation.txGB)))error('monitor_correction_conflict','Correction ledger readback changed');
+}
 const standardCounters = report => {
   if (!report.boot_id) return false;
   try {trafficCounter(report.net_rx_total);trafficCounter(report.net_tx_total);return true;} catch (_) {return false;}
@@ -134,11 +285,12 @@ export async function recordMonitorLive(env,principal,session,event) {
 export function projectMonitorMonth(state) {
   const traffic=state.traffic;
   const known=state.migration?.knownMonth;
-  const knownPeriod=traffic && known?.monthStart===traffic.monthStart;
+  const corrected=traffic && state.monthCorrection?.periodStart===traffic.monthStart;
+  const knownPeriod=!corrected && traffic && known?.monthStart===traffic.monthStart;
   const unknownMonth=knownPeriod && (known.exactBaseline===false ||
     ![known.rx,known.tx].every(v=>Number.isSafeInteger(Number(v)) && /^(?:0|[1-9]\d*)$/.test(v)));
   return {rx:unknownMonth ? null : traffic?.monthRx ?? null,tx:unknownMonth ? null : traffic?.monthTx ?? null,
-    source:unknownMonth ? 'unknown-legacy-baseline' : knownPeriod ? 'legacy-baseline+native-delta' : 'ledger',
+    source:corrected ? 'correction+native-delta' : unknownMonth ? 'unknown-legacy-baseline' : knownPeriod ? 'legacy-baseline+native-delta' : 'ledger',
     precision:unknownMonth ? 'unknown' : knownPeriod ? 'legacy-number+exact-bytes' : 'exact-bytes',periodStart:traffic?.monthStart ?? null};
 }
 
@@ -329,10 +481,22 @@ export async function recordMonitorBatch(env,principal,session,batch) {
   }
   const timestamps = [...params.samples.map(s=>s.sampledAt),...params.probes.map(p=>p.sampledAt)];
   const minTs = timestamps.length ? Math.min(...timestamps) : Date.now(), maxTs = timestamps.length ? Math.max(...timestamps) : minTs;
-  const state = JSON.stringify({...previous,traffic,latest,networkMark,facts:session.facts ?? previous?.facts ?? null,lateSamples,source:'cf-batch',
+  const nextState = {...previous,traffic,latest,networkMark,facts:session.facts ?? previous?.facts ?? null,lateSamples,source:'cf-batch',
     receivedAt:Date.now(),clock:params.clock,migration:{legacySource:null,knownMonth:null,...migration,mode:'monitor',
       needsBaseline:false,transitions:(migration.transitions || 0)+(migration.mode === 'legacy' ? 1 : 0),
-      activatedAt:previous?.migration?.activatedAt ?? Date.now(),firstSampledAt:previous?.migration?.firstSampledAt ?? minTs}});
+      activatedAt:previous?.migration?.activatedAt ?? Date.now(),firstSampledAt:previous?.migration?.firstSampledAt ?? minTs}};
+  const correction=await correctionRow(db,serverId),operation=correction && JSON.parse(correction.operation);
+  let committed=null;
+  if(correction?.token_version===tokenVersion && operation?.status==='prepared') {
+    if(Date.now()>=operation.expiresAt || operation.periodStart!==trafficCalendar(Date.now(),session.calendar).monthStart || (session.calendar?.resetDay ?? 1)!==(operation.resetDay ?? 1)) {
+      committed={...operation,status:'cancelled',reason:'expired'};
+    } else {
+      validCorrection(operation,operation,session);
+      if(operation.cutoff.stream!==params.stream || params.sequence>operation.cutoff.sequence)error('monitor_correction_pending','Correction cutoff is pending');
+      if(params.sequence===operation.cutoff.sequence)committed=applyCorrectionAtCutoff(nextState,operation,params,session.calendar);
+    }
+  }
+  const state=JSON.stringify(nextState);
   if (monitorBytes(state).length > MONITOR_STATE_BYTES) error('monitor_storage_overflow','Node state storage overflow');
   const parts = await packMonitorBucket(bookedSamples,params.probes);
   const storedParams = await compressMonitorBytes(monitorBytes(paramsRaw));
@@ -357,12 +521,22 @@ export async function recordMonitorBatch(env,principal,session,batch) {
     VALUES (?,?,?,?,?,?,?) ON CONFLICT(server_id) DO UPDATE SET revision=excluded.revision,token_version=excluded.token_version,
     generation=excluded.generation,active_stream=excluded.active_stream,durable_through=excluded.durable_through,state=excluded.state`)
     .bind(serverId,revision+1,tokenVersion,session.generation,params.stream,params.sequence,state));
-  const persisted = await db.batch(writes);
+  if(committed)writes.push(correctionWrite(db,serverId,correction,committed,tokenVersion,session.leaseUntil));
+  if(committed?.status==='committed')writes.push(correctionAdminGuard(db,correction));
+  let persisted;
+  try {persisted=await db.batch(writes);} catch(failure) {
+    if(committed?.status==='committed' && failure.message?.includes('monitor_correction_admin_denied') && !(await correctionAdminCheck(db,correction).first()).valid) {
+      await cancelMonitorTrafficCorrection(db,serverId,{expectedOperationId:operation.operationId,reason:'admin_expired'});
+      return recordMonitorBatch(env,principal,session,batch);
+    }
+    throw failure;
+  }
   if (persisted.some(r=>!r.success)) throw new Error('Monitor telemetry commit failed');
   // Revocation after the atomic commit suppresses ACK, not receipt; same-scope retry can recover it later.
   await guard(principal,session);
   await authority(db,principal);
   await guard(principal,session);
+  if(committed?.status==='committed')await verifyCorrectionReadback(db,serverId,committed);
   clearTelemetryCaches();
   return ack;
 }

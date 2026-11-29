@@ -1866,6 +1866,14 @@ export class MetricsBroadcaster {
     const url = new URL(request.url);
     const path = url.pathname;
     const method = request.method;
+    if(method==='POST' && path==='/monitor-correction-status' && url.origin==='https://metrics.internal') {
+      const {serverId}=await request.json();
+      await this.monitorAgentSession.ready;
+      const owner=this.monitorAgentSession.owners.get(serverId);
+      const socket=this.monitorAgentSession.sockets().find(ws=>{const a=ws.deserializeAttachment();return a.serverId===serverId && a.generation===owner?.generation;});
+      const current=socket && await this.monitorAgentSession.authorize(socket,true,false),a=current ? socket.deserializeAttachment():null;
+      return Response.json({mode:owner?.source==='monitor'?'native':null,supported:a?.capabilities.some(c=>c.method==='cf.reporting.configure') ? a.reportingV2===true : null});
+    }
     if (method === 'GET' && path === '/monitor-agent' && url.origin === 'https://metrics.internal') {
       return this.monitorAgentSession.upgrade(request);
     }

@@ -11,7 +11,7 @@ import { mergeMetricsIntoServer } from '../src/utils/metrics.js';
 import { monitorReceiptText } from '../src/shared/monitorTelemetry.js';
 import { createMonitorRuntimeFixture,send,frames,until } from './fixtures/monitor-runtime.mjs';
 import { exportMonitorMetadata,importMonitorMetadata,validMonitorMetadata } from '../src/database/monitorBackup.js';
-import { projectMonitorLatest } from '../src/database/monitorTelemetry.js';
+import { projectMonitorLatest,projectMonitorMonth } from '../src/database/monitorTelemetry.js';
 import { evaluateTrafficAlert } from '../src/services/notification.js';
 import { handleServerAPI,handleServersAPI } from '../src/handlers/dashboard.js';
 import { handleAdminAPI } from '../src/handlers/admin.js';
@@ -183,6 +183,11 @@ test('backup validates authoritative ledger/time/period/state and internal ident
     b=>b.nodes[0].state.traffic.rx='1.5',b=>b.nodes[0].state.traffic.monthStart='2026-02-30',
     b=>b.nodes[0].state.traffic.observedAt=-1,b=>b.nodes[0].state.latest.sampledAt=1.5,
     b=>b.nodes[0].state.networkMark.pendingElapsedMs=-2,b=>b.nodes[0].state.latest.report.cpu=-1,
+    b=>b.nodes[0].state.monthCorrection={periodStart:'2026-11-01'},
+    b=>b.nodes[0].state.monthCorrection={operationId:'0',periodStart:'2026-11-01'},
+    b=>b.nodes[0].state.monthCorrection={operationId:'01',periodStart:'2026-11-01'},
+    b=>b.nodes[0].state.monthCorrection={operationId:1,periodStart:'2026-11-01'},
+    b=>b.nodes[0].state.monthCorrection={operationId:'1',periodStart:'2026-02-30'},
     b=>b.ids=[{id:43,server_id:'a'},{id:43,server_id:'b'}],b=>b.ids=[{id:43,server_id:'a'},{id:44,server_id:'a'}],
     b=>b.probeIds=[{id:1,metric_id:'p_a'},{id:1,metric_id:'p_b'}],b=>b.nodes.push(structuredClone(b.nodes[0]))];
   const before=await h.db.prepare('SELECT * FROM monitor_telemetry_nodes').all();
@@ -190,6 +195,24 @@ test('backup validates authoritative ledger/time/period/state and internal ident
   assert.deepEqual((await h.db.prepare('SELECT * FROM monitor_telemetry_nodes').all()).results,before.results);
   await invoke('recordMonitorStandard',h.env,principal,session(),{report:{cpu:8,boot_id:'boot',net_rx_total:'1.5',net_tx_total:'9223372036854775808'},receivedAt:at+5000});
   assert.equal(validMonitorMetadata(await exportMonitorMetadata(h.db,['uuid-a'])),true);
+});
+
+test('backup keeps old and valid correction markers while round-trip projection preserves unknown and zero',async t=> {
+  const h=await fixture(t);await legacy(h.db);await h.db.prepare('UPDATE metrics_history SET net_rx_monthly=1000.5,net_tx_monthly=0').run();
+  await invoke('recordMonitorBatch',h.env,principal,session(),frame(1,{samples:[sample('100',at),sample('101',at+1000)],probes:[]}));
+  const original=await exportMonitorMetadata(h.db,['uuid-a']),traffic=original.nodes[0].state.traffic;
+  const cases=[
+    [undefined,{rx:null,tx:null,source:'unknown-legacy-baseline',precision:'unknown'}],
+    [{operationId:'1',periodStart:traffic.monthStart},{rx:traffic.monthRx,tx:traffic.monthTx,source:'correction+native-delta',precision:'exact-bytes'}],
+    [{operationId:'1',periodStart:'2026-10-01'},{rx:null,tx:null,source:'unknown-legacy-baseline',precision:'unknown'}]
+  ];
+  for(const [marker,expected] of cases) {
+    const backup=structuredClone(original);if(marker)backup.nodes[0].state.monthCorrection=marker;else delete backup.nodes[0].state.monthCorrection;
+    assert.equal(validMonitorMetadata(backup),true);
+    await h.db.prepare('DELETE FROM monitor_telemetry_nodes').run();await importMonitorMetadata(h.db,backup,['uuid-a']);
+    const restored=JSON.parse((await h.db.prepare("SELECT state FROM monitor_telemetry_nodes WHERE server_id='uuid-a'").first()).state);
+    assert.deepEqual(projectMonitorMonth(restored),{...expected,periodStart:traffic.monthStart});
+  }
 });
 
 test('collect0 live survives D1 rebuild, refreshes actual shared callers, and creates no resource history or traffic',async t=> {

@@ -177,6 +177,30 @@ test('frozen CF method fixtures enforce explicit fields/version, exact negotiati
   }
 });
 
+test('reporting v2 is a separate opt-in capability and binds correction result to operation and cutoff', () => {
+  const v1 = { senderRole:'hub',receiverRole:'agent',implemented:allCapabilities,negotiated:[{method:'cf.reporting.configure',version:1}] };
+  const caps2 = { jsonrpc:'2.0',method:'cf.capabilities',id:'caps-v2',params:{version:2,supports:[{method:'cf.reporting.configure',version:2}]} };
+  // v2 selection is carried by the authenticated upgrade, never an altered v1 capability list.
+  assert.throws(()=>parse(JSON.stringify(caps2),{senderRole:'agent',receiverRole:'hub',implemented:[{method:'cf.reporting.configure',version:2}]}),{code:-32002});
+  const correction = { operationId:'7',rxGB:'10',txGB:'0',periodStart:'2026-11-01',expiresAt:1795453200000,action:'prepare' };
+  const v2 = { senderRole:'hub',receiverRole:'agent',implemented:[{method:'cf.reporting.configure',version:2}],negotiated:[{method:'cf.reporting.configure',version:2}] };
+  const raw = JSON.stringify({jsonrpc:'2.0',method:'cf.reporting.configure',id:'prepare-7',params:{version:2,revision:'a'.repeat(32),persistent:{collectIntervalSeconds:2,batchIntervalSeconds:60,activeReportIntervalSeconds:2,resetDay:1,interface:'eth0',connectionMode:'auto',sshLoginEnabled:false,userAgent:'cfsm'},trafficCorrection:correction}});
+  assert.throws(()=>parse(raw,v1),{code:-32002});
+  assert.equal(parse(raw,v2).params.trafficCorrection.operationId,'7');
+  for(const mutate of [
+    value=>value.params.trafficCorrection.operationId='07',
+    value=>value.params.trafficCorrection.periodStart='2026-02-30',
+    value=>value.params.trafficCorrection.expiresAt=0,
+    value=>value.params.trafficCorrection.cutoff={stream:'stream-a',sequence:0},
+    value=>value.params.trafficCorrection.extra=true
+  ]) { const value=JSON.parse(raw);mutate(value);assert.throws(()=>parse(JSON.stringify(value),v2)); }
+  const result={version:2,revision:'a'.repeat(32),persisted:true,trafficCorrection:{operationId:'7',rxGB:'10',txGB:'0',periodStart:'2026-11-01',expiresAt:1795453200000,status:'prepared',cutoff:{stream:'stream-a',sequence:17}}};
+  const response=JSON.stringify({jsonrpc:'2.0',id:'prepare-7',result});
+  assert.equal(parse(response,{...v2,senderRole:'agent',receiverRole:'hub',expectedResponse:{id:'prepare-7',method:'cf.reporting.configure',version:2}}).result.trafficCorrection.cutoff.sequence,17);
+  const mismatched=JSON.parse(response);mismatched.result.trafficCorrection.operationId='8';
+  assert.throws(()=>parse(JSON.stringify(mismatched),{...v2,senderRole:'agent',receiverRole:'hub',expectedResponse:{id:'prepare-7',method:'cf.reporting.configure',version:2},expectedCorrection:correction}));
+});
+
 test('CF batch enforces sample count, strict i64, extra metrics and safe configuration independently of standard traffic tolerance', () => {
   const method = extensions.methods.find(method => method.name === 'cf.report.batch');
   const frame = JSON.parse(method.examples[0].raw);

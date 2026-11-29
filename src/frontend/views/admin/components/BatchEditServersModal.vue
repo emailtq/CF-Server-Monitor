@@ -64,10 +64,10 @@
             <input type="number" v-model="form.traffic_alert_percent" class="form-input" :disabled="!enabled.traffic_alert_percent" min="0" max="100" step="1">
           </BatchEditField>
           <BatchEditField :enabled="enabled.rx_correction" :label="`${trans.rxCorrection} (GB)`" @toggle="toggleField('rx_correction', $event)">
-            <input type="number" v-model="form.rx_correction" class="form-input" :disabled="!enabled.rx_correction" min="0" step="0.1">
+            <input type="text" inputmode="decimal" v-model="form.rx_correction" class="form-input" :disabled="!enabled.rx_correction">
           </BatchEditField>
           <BatchEditField :enabled="enabled.tx_correction" :label="`${trans.txCorrection} (GB)`" @toggle="toggleField('tx_correction', $event)">
-            <input type="number" v-model="form.tx_correction" class="form-input" :disabled="!enabled.tx_correction" min="0" step="0.1">
+            <input type="text" inputmode="decimal" v-model="form.tx_correction" class="form-input" :disabled="!enabled.tx_correction">
           </BatchEditField>
         </div>
 

@@ -46,6 +46,20 @@ test('locale values keep the same interpolation placeholders as the default loca
   }
 })
 
+test('admin correction status is conditional on an actual operation and has every locale copy', () => {
+  for (const componentPath of [
+    '../src/frontend/views/admin/components/EditServerModal.vue',
+    '../src/frontend/views/admin/components/BatchEditServersModal.vue'
+  ]) {
+    const component = readFileSync(new URL(componentPath, import.meta.url), 'utf8')
+    assert.doesNotMatch(component, /correctionNativeUnsupported/)
+    if(componentPath.endsWith('/EditServerModal.vue'))assert.match(component, /v-if="editForm\.traffic_correction\?\.status"/)
+  }
+  for (const code of LANGUAGE_CODES) {
+    for(const status of ['queued','prepared','committed','cancelled','expired','unsupported'])assert.ok(locales[code]['correction_' + status]?.trim(), `locale "${code}" is missing correction ${status} copy`)
+  }
+})
+
 test('locales do not leave values empty when the default locale has text', () => {
   for (const code of LANGUAGE_CODES) {
     if (code === DEFAULT_LANGUAGE) continue
