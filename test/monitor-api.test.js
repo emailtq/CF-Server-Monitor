@@ -36,7 +36,8 @@ async function fixture(t, { zero = true } = {}) {
     db.prepare('INSERT INTO settings VALUES(?,?)').bind('latency_tasks', JSON.stringify({version:1,revision:1,tasks:[{id:'p_a',metric_id:'p_a',name:'Local probe',nodes:['uuid-a'],target:'secret.example:123',interval:60}]}))
   ]);
   await ensureMonitorTelemetrySchema(db);
-  const now = Math.floor(Date.now()/60000)*60000;
+  // Keep the whole probe sequence in the past even when the test starts at a minute boundary.
+  const now = Math.floor(Date.now()/60000)*60000-60000;
   const report = rx => ({...sample(rx,now),report:{...sample(rx,now).report,uptime:60,load:[1,2,3],mem_total:1000,mem_used:250,swap_total:0,swap_used:0,disk_total:2000,disk_used:500,net_rx:10,net_tx:20,tcp:1,udp:2,procs:3}});
   await recordMonitorBatch({DB:db},principal,session({facts:{os:'Debian',virt:'kvm',cpu_cores:2,ipv4:'192.0.2.9',hostname:'private-host'}}),frame(1,{samples:[{...report('10'),elapsedMs:1000,report:{...report('10').report,cpu:100}},{...report('20'),sampledAt:now+1000,elapsedMs:59000,report:{...report('20').report,cpu:0}}],probes:(zero ? [10,20,-1,0] : [10,20,-1]).map((latencyMs,i)=>({taskId:1,metricId:'p_a',sampledAt:now+i*1000,latencyMs}))}));
   const getState = async () => JSON.parse((await db.prepare("SELECT state FROM monitor_telemetry_nodes WHERE server_id='uuid-a'").first()).state);

@@ -1175,7 +1175,9 @@ export class MetricsBroadcaster {
       const leases = [...this._getAgentReportWebSockets(), ...this.monitorAgentSession.sockets()].map(ws => ws.deserializeAttachment()).filter(attachment => attachment?.authenticated)
         .map(attachment => attachment.kind === MONITOR_AGENT_KIND ? (attachment.leaseUntil || Date.now()) - 30000 : attachment.leaseUntil || Date.now());
       if (!leases.length) return true;
-      await this.state.storage.setAlarm(Math.min(this._nextUtcHourAlarmTime(), ...leases));
+      const deadline = Math.min(this._nextUtcHourAlarmTime(), ...leases);
+      const current = await this.state.storage.getAlarm();
+      if (!Number.isSafeInteger(current) || current > deadline) await this.state.storage.setAlarm(deadline);
       return true;
     } catch (e) {
       console.warn('[update-ws] Failed to schedule WSS hour alarm:', e?.message || e);

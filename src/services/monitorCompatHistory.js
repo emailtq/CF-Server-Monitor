@@ -240,13 +240,23 @@ export async function loadMonitorStandardHistory(db, id, query, { accessDays = 1
     for (const p of legacyPing.ping) result.loss[p.task_id] = null;
     result.metrics.sort((a,b)=>a.ts-b.ts); result.ping.sort((a,b)=>a.task_id-b.task_id || a.ts-b.ts);
     result.step = step;
-    const availableTimes = [...legacy.map(row=>row.timestamp),
-      ...(native?.rawSamples.map(s=>s.sampledAt) || []), ...(native?.resourceBuckets.map(b=>b.ts) || []),
-      ...(native?.probeSeries.flatMap(p=>p.samples.map(s=>s.sampledAt)) || [])];
+    let firstAvailableAt = Infinity, lastAvailableAt = -Infinity;
+    // Dense probe histories can exceed the runtime's function argument limit.
+    const trackTime = time => {
+      firstAvailableAt = Math.min(firstAvailableAt, time);
+      lastAvailableAt = Math.max(lastAvailableAt, time);
+    };
+    for (const row of legacy) trackTime(row.timestamp);
+    if (native) {
+      for (const sample of native.rawSamples) trackTime(sample.sampledAt);
+      for (const bucket of native.resourceBuckets) trackTime(bucket.ts);
+      for (const probe of native.probeSeries) {
+        for (const sample of probe.samples) trackTime(sample.sampledAt);
+      }
+    }
     result.coverage = {...result.coverage,from,to,accessDays,legacySamples:legacy.length,legacyProbeDenominator:'unknown',
-      firstAvailableAt:Math.min(...availableTimes,Infinity), lastAvailableAt:Math.max(...availableTimes,-Infinity)};
-    if (!Number.isFinite(result.coverage.firstAvailableAt)) result.coverage.firstAvailableAt=null;
-    if (!Number.isFinite(result.coverage.lastAvailableAt)) result.coverage.lastAvailableAt=null;
+      firstAvailableAt:Number.isFinite(firstAvailableAt) ? firstAvailableAt : null,
+      lastAvailableAt:Number.isFinite(lastAvailableAt) ? lastAvailableAt : null};
     if (series.length) {
       if (series[0] !== 'metrics') result.metrics=[];
       if (series[0] !== 'ping') {result.ping=[];result.probes={};result.loss={};result.attempts={};}

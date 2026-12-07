@@ -1,9 +1,11 @@
 import { authenticateNodeRequest } from '../middleware/nodeAuth.js';
-import { readLatencyTaskDocument, ensureLatencyTasks } from '../database/latencyTasks.js';
+import { readLatencyTaskDocument, readLatencyTaskSnapshot, ensureLatencyTasks } from '../database/latencyTasks.js';
 import { getMonitorProbeIds } from '../database/monitorProbeIds.js';
+import { EXTRA_PING_ID_PATTERN } from '../shared/extraPing.js';
 import { latencyTaskAssigned } from '../shared/latencyTasks.js';
 import { validatePingNode } from '../shared/pingNode.js';
 import { loadSiteSettings } from '../utils/settings.js';
+import { normalizeTrafficLimitGb } from '../utils/traffic.js';
 import { clearLatestReportUpdate } from '../utils/latestReportCache.js';
 import { parseAgentRpc, serializeAgentRpc, agentRpcErrorResponse, negotiateMonitorCapabilities } from '../shared/monitorAgentProtocol.js';
 import { ensureMonitorTelemetrySchema, recordMonitorBatch, recordMonitorStandard, recordMonitorLive, markMonitorLegacy, projectMonitorLatest, readMonitorLatest,
@@ -50,6 +52,9 @@ export class MonitorAgentSession {
     this.inputs = new Map();
     this.queues = new Map();
     this.standardHeld = new Map();
+    this.probeIds = new Map();
+    // Attachments survive eviction; this instance must recheck authority before reusing their lease.
+    this.authorizedSockets = new WeakSet();
     this.ready = this.restore();
   }
 
@@ -151,7 +156,7 @@ export class MonitorAgentSession {
     const policy = await this.host.env.DB.prepare("SELECT value FROM settings WHERE key = 'site_options'").first();
     const settings = policy && JSON.parse(policy.value);
     if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error('Node policy unavailable');
-    const row = await this.host.env.DB.prepare(`SELECT n.token_version, n.credential_version, s.ping_mode
+    const row = await this.host.env.DB.prepare(`SELECT n.token_version, n.credential_version, s.ping_mode, s.traffic_limit
       FROM terminal_nodes n JOIN servers s ON s.id = n.server_id WHERE n.server_id = ?`).bind(principal.serverId).first();
     if (!row || row.token_version !== principal.tokenVersion) return null;
     return row;
@@ -177,7 +182,7 @@ export class MonitorAgentSession {
         if (!Number.isSafeInteger(alarm) || !this.hasLease(ws,attachment) || alarm > ws.deserializeAttachment().leaseUntil) {this.close(ws);return false;}
       }
       if (!this.hasLease(ws,attachment)) {this.close(ws);return false;}
-      if (!force && checkedAt < ws.deserializeAttachment().leaseUntil - LEASE_MS / 2) return true;
+      if (!force && this.authorizedSockets.has(ws) && checkedAt < ws.deserializeAttachment().leaseUntil - LEASE_MS / 2) return true;
       const row = await this.readAuthority(attachment);
       if (!row || !this.hasLease(ws,attachment)) {
         this.close(ws, 'Node token revoked'); return false;
@@ -187,8 +192,23 @@ export class MonitorAgentSession {
         if (!await this.host._scheduleAgentWssHourAlarm()) {this.close(ws); return false;}
       }
       if (!this.hasLease(ws,attachment)) {this.close(ws);return false;}
+      this.authorizedSockets.add(ws);
       return true;
     } catch (_) { this.close(ws); return false; }
+  }
+
+  async resolveProbeIds(metricIds) {
+    if (!Array.isArray(metricIds) || metricIds.some(id => typeof id !== 'string' || !EXTRA_PING_ID_PATTERN.test(id))) {
+      throw new TypeError('Invalid monitor metric IDs');
+    }
+    const ids = new Map(metricIds.map(id => [id, this.probeIds.get(id)]));
+    const missing = [...ids.keys()].filter(id => !ids.get(id));
+    if (missing.length) for (const [metricId, id] of await getMonitorProbeIds(this.host.env.DB, missing)) {
+      ids.set(metricId, id);
+      this.probeIds.set(metricId, id);
+      while (this.probeIds.size > 4096) this.probeIds.delete(this.probeIds.keys().next().value);
+    }
+    return ids;
   }
 
   async tasks(serverId, initialize = false, cf = false) {
@@ -200,7 +220,7 @@ export class MonitorAgentSession {
     if (!row) throw new Error('Node tasks unavailable');
     if (!cf && tasks.length > 64) return {error:'monitor_tcp_tasks_limit', count:tasks.length, revision:document.revision};
     if (!cf && tasks.length && row.ping_mode === 'icmp') return {error:'monitor_icmp_tasks_unavailable',count:tasks.length,revision:document.revision};
-    const ids = await getMonitorProbeIds(this.host.env.DB, tasks.map(task => task.metric_id || task.id));
+    const ids = await this.resolveProbeIds(tasks.map(task => task.metric_id || task.id));
     // Existing CF TCP probes use port 80 for bare hosts (probe.go defaultTaskPingTCPPort).
     const assigned = tasks.map(task => ({id:ids.get(task.metric_id || task.id),
       target:/^(?:\[[^\]]+\]|[^:]+):\d+$/.test(task.target) ? task.target : `${task.target}:80`,interval:task.interval}));
@@ -338,8 +358,9 @@ export class MonitorAgentSession {
       if (rpc.method === 'cf.report.batch') {
         try {
           const input=this.inputs.get(attachment.serverId);if(input)delete input.liveCheckpoint;
-          const ack=await recordMonitorBatch(this.host.env,attachment,await this.batchSession(attachment,ws),raw);
-          this.evaluateTraffic(attachment.serverId);
+          const session=await this.batchSession(attachment,ws);
+          const ack=await recordMonitorBatch(this.host.env,attachment,session,raw);
+          this.evaluateTraffic(attachment.serverId,session.trafficLimit);
           ws.send(serializeAgentRpc({kind:'response',id:rpc.id,result:ack},{senderRole:'hub',receiverRole:'agent',implemented:IMPLEMENTED,negotiated:attachment.capabilities,expectedResponse:{id:rpc.id,method:rpc.method}}));
           await this.dispatchCorrection(ws);
         } catch (error) {ws.send(JSON.stringify(batchFailure(error,rpc).body));}
@@ -407,9 +428,9 @@ export class MonitorAgentSession {
         this.host._cacheLatestReportUpdates([{serverId:attachment.serverId,samples:[{ts:receivedAt,data:projection}]}],receivedAt);
       } else if (rpc.method === 'ping.result' && rpc.probeResult) {
         // Validate the delivered generation against the live catalog before recording the standard receiver probe.
-        const document = await readLatencyTaskDocument(this.host.env.DB);
-        if (!document) throw new Error('Node tasks unavailable');
-        const catalogRaw=(await this.host.env.DB.prepare("SELECT value FROM settings WHERE key='latency_tasks'").first())?.value;
+        const snapshot = await readLatencyTaskSnapshot(this.host.env.DB);
+        if (!snapshot) throw new Error('Node tasks unavailable');
+        const {raw:catalogRaw,document} = snapshot;
         if (JSON.parse(catalogRaw).revision !== document.revision) return;
         if (!await this.authorize(ws,true,false) || !this.hasLease(ws,attachment)) return;
         const current = ws.deserializeAttachment();
@@ -449,7 +470,8 @@ export class MonitorAgentSession {
     });
   }
 
-  evaluateTraffic(serverId) {
+  evaluateTraffic(serverId, trafficLimit = undefined) {
+    if(trafficLimit !== undefined && !(normalizeTrafficLimitGb(trafficLimit) > 0))return;
     if(typeof this.host.state.waitUntil!=='function')return;
     this.host.state.waitUntil(this.run(serverId,async()=> {
       const server=await this.host.env.DB.prepare('SELECT * FROM servers WHERE id=?').bind(serverId).first();
@@ -493,23 +515,27 @@ export class MonitorAgentSession {
   async batchSession(attachment,ws=null) {
     const db=this.host.env.DB;
     const server=await db.prepare('SELECT reset_day FROM servers WHERE id=?').bind(attachment.serverId).first();
-    const catalog=(await db.prepare("SELECT value FROM settings WHERE key='latency_tasks'").first())?.value;
-    const document=await readLatencyTaskDocument(db);
-    if (!document) throw new Error('Node tasks unavailable');
-    if ((await db.prepare("SELECT value FROM settings WHERE key='latency_tasks'").first())?.value !== catalog) throw new Error('Node catalog changed');
+    const snapshot=await readLatencyTaskSnapshot(db);
+    if (!snapshot) throw new Error('Node tasks unavailable');
+    const {raw:catalog,document}=snapshot;
+    if (JSON.parse(catalog).revision !== document.revision) throw new Error('Node catalog changed');
     const periods=(document.monitorAssignments || []).filter(p=>p.serverId === attachment.serverId);
-    const ids=await getMonitorProbeIds(db,[...new Set(periods.map(p=>p.metricId))]);
+    const ids=await this.resolveProbeIds([...new Set(periods.map(p=>p.metricId))]);
     const expected=this.owners.get(attachment.serverId);
     const same=()=>this.owners.get(attachment.serverId) === expected && expected.generation === attachment.generation && expected.tokenVersion === attachment.tokenVersion;
-    return {generation:attachment.generation,leaseUntil:ws ? ws.deserializeAttachment().leaseUntil : Date.now()+LEASE_MS,
+    const session={generation:attachment.generation,leaseUntil:ws ? ws.deserializeAttachment().leaseUntil : Date.now()+LEASE_MS,
       isCurrent:()=>same() && (!ws || this.hasLease(ws,attachment)),
       assertCurrent:async()=>{
-        if (!same() || !await this.readAuthority(attachment)) return false;
+        if (!same()) return false;
+        const authority=await this.readAuthority(attachment);
+        if (!authority) return false;
+        if (Object.hasOwn(authority,'traffic_limit')) session.trafficLimit=authority.traffic_limit;
         if((await db.prepare('SELECT reset_day FROM servers WHERE id=?').bind(attachment.serverId).first())?.reset_day!==server?.reset_day)return false;
         const row=await db.prepare("SELECT value FROM settings WHERE key='latency_tasks'").first();
         return row?.value === catalog && (!ws || await this.authorize(ws,true,false));
       },admitStream:true,catalogRaw:catalog,tasks:periods.map(p=>({...p,taskId:ids.get(p.metricId)})),
       facts:this.inputs.get(attachment.serverId)?.facts,calendar:{resetDay:server?.reset_day ?? 1},calendarResetDay:server?.reset_day ?? null};
+    return session;
   }
 
   async dispatchConfiguration(ws) {
@@ -619,10 +645,11 @@ export class MonitorAgentSession {
         rpc=parseAgentRpc(raw,{implemented:IMPLEMENTED,negotiated:owner.capabilities});
         if(rpc.method !== 'cf.report.batch') return unavailable('monitor_invalid_batch',400);
         const input=this.inputs.get(principal.serverId);if(input)delete input.liveCheckpoint;
-        const ack=await recordMonitorBatch(this.host.env,principal,await this.batchSession(owner),raw);
+        const session=await this.batchSession(owner);
+        const ack=await recordMonitorBatch(this.host.env,principal,session,raw);
         const live=this.sockets().find(ws=>{const a=ws.deserializeAttachment();return a.serverId===principal.serverId&&a.generation===owner.generation;});
         if(live)await this.dispatchCorrection(live);
-        this.evaluateTraffic(principal.serverId);
+        this.evaluateTraffic(principal.serverId,session.trafficLimit);
         return new Response(serializeAgentRpc({kind:'response',id:rpc.id,result:ack},{senderRole:'hub',receiverRole:'agent',implemented:IMPLEMENTED,negotiated:owner.capabilities,expectedResponse:{id:rpc.id,method:rpc.method}}),
           {headers:{'Content-Type':'application/json','Cache-Control':'no-store'}});
       });

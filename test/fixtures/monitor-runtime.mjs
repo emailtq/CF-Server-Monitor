@@ -14,6 +14,7 @@ export async function createMonitorRuntimeFixture(t, options = {}) {
     bundle:true,write:false,format:'esm',platform:'browser',external:['cloudflare:*']});
   const mf = new Miniflare({modules:true, script:output.outputFiles[0].text, compatibilityDate:'2024-12-01', compatibilityFlags:['nodejs_compat'],
     d1Databases:{DB:'monitor-session'}, durableObjects:{METRICS_BROADCASTER:{className:'TestMetricsBroadcaster', useSQLite:true}},
+    ...(options.budget ? {bindings:{BUDGET_MEASURE:true}} : {}),
     ...(options.outboundService ? {outboundService:options.outboundService} : {}),
     ...(options.persistencePath ? {resourcePersistencePath:options.persistencePath} : {})});
   const clients = [];
@@ -25,7 +26,7 @@ export async function createMonitorRuntimeFixture(t, options = {}) {
   if (options.seed !== false) await saveSiteOptions(db, {jwt_secret:'s'.repeat(64), wss_report_enabled:'true', terminal_enabled:'false', is_public:options.public ? 'true' : 'false',
     custom_ct:'',custom_cu:'',custom_cm:'',custom_bd:'',node_1:'',node_2:'',node_3:'',node_4:'',extra_ping_nodes:[]});
   const nodes = {};
-  for (const [index, id] of ['node-a','node-b'].entries()) {
+  for (const [index, id] of (options.nodeIds || ['node-a','node-b']).entries()) {
     await db.prepare('INSERT OR IGNORE INTO servers(id,name,history_partition_id) VALUES(?,?,?)').bind(id,id,index+1).run();
     nodes[id] = options.nodes?.[id] || await issueNodeToken(db,id);
   }
@@ -62,9 +63,49 @@ export const send = (peer, method, params, id) => peer.ws.send(JSON.stringify({j
 
 const runtimeSource = `
 import worker, {MetricsBroadcaster} from './src/index.js';
-const runtimeNow=Date.now;let clockOffset=0;Date.now=()=>runtimeNow()+clockOffset;
+import {readMonitorTelemetry,reserveMonitorTrafficCorrection} from './src/database/monitorTelemetry.js';
+import {loadMonitorStandardHistory} from './src/services/monitorCompatHistory.js';
+const runtimeNow=Date.now;let clockOffset=0,budgetNow=null;Date.now=()=>budgetNow??runtimeNow()+clockOffset;
 const runtimeTick=performance.now.bind(performance);let fixedTick=null;
 Object.defineProperty(performance,'now',{value:()=>fixedTick ?? runtimeTick()});
+
+const workerCounts={dbCalls:0,dbRowsRead:0,dbRowsWritten:0,requests:0,doFetches:0,scheduled:0};
+let workerSql=null;
+function budgetEnv(env) {
+  const raw=env.DB, statements=new WeakMap();
+  const record=(r,sql)=>{
+    workerCounts.dbCalls++;workerCounts.dbRowsRead+=r.meta?.rows_read || 0;workerCounts.dbRowsWritten+=r.meta?.rows_written || 0;
+    if(workerSql)workerSql.push({sql,rowsRead:r.meta.rows_read,rowsWritten:r.meta.rows_written,resultRows:r.results?.length ?? 0});
+    return r;
+  };
+  const wrap=(s,sql)=>{
+    const proxy=new Proxy(s,{get(target,key){
+      if(key==='bind')return (...args)=>wrap(target.bind(...args),sql);
+      if(key==='all'||key==='run')return async (...args)=>record(await target[key](...args),sql);
+      if(key==='first')return async (...args)=>{const r=record(await target.all(),sql);return args.length?r.results[0]?.[args[0]]:r.results[0]??null;};
+      return typeof target[key]==='function'?target[key].bind(target):target[key];
+    }});
+    statements.set(proxy,{s,sql});return proxy;
+  };
+  const DB=new Proxy(raw,{get(target,key){
+    if(key==='prepare')return sql=>wrap(target.prepare(sql),sql);
+    if(key==='batch')return async items=>(await target.batch(items.map(s=>statements.get(s)?.s || s)))
+      .map((result,index)=>record(result,statements.get(items[index])?.sql));
+    return typeof target[key]==='function'?target[key].bind(target):target[key];
+  }});
+  const namespace=env.METRICS_BROADCASTER;
+  const METRICS_BROADCASTER=new Proxy(namespace,{get(target,key){
+    if(key==='get')return (...args)=>{
+      const stub=target.get(...args);
+      return new Proxy(stub,{get(s,k){
+        if(k==='fetch')return (...args)=>{workerCounts.doFetches++;return s.fetch(...args);};
+        return typeof s[k]==='function'?s[k].bind(s):s[k];
+      }});
+    };
+    return typeof target[key]==='function'?target[key].bind(target):target[key];
+  }});
+  return {...env,DB,METRICS_BROADCASTER};
+}
 
 export class TestMetricsBroadcaster extends MetricsBroadcaster {
   constructor(state,env) {
@@ -151,13 +192,31 @@ export class TestMetricsBroadcaster extends MetricsBroadcaster {
   async fetch(request) {
     if (new URL(request.url).pathname !== '/test/control') return super.fetch(request);
     const {op,...fields}=await request.json();
+    if (op==='meter') return Response.json({counts:this.counts});
+    if (op==='budgetNow') return Response.json({now:Date.now(),tick:performance.now()});
+    if (op==='budgetTopology') return Response.json({standardLegacyAgents:this.standardAgentWebSockets.size,
+      standardCompatViewers:this.monitorCompatSockets.size,hibernatableMonitorAgents:this.monitorAgentSession.sockets().length,
+      compatTimerActive:!!this.monitorCompatTimer});
+    if (op==='budgetClock') {budgetNow=fields.now;fixedTick=0;return Response.json({now:Date.now()});}
+    if (op==='budgetLatest') return Response.json([...this.monitorAgentSession.inputs].map(([id,input])=>[id,input.latest?.report?.cpu ?? null]));
+    if (op==='budgetAlarm') {await this.testStorage.deleteAlarm();await this.alarm();return Response.json({counts:this.counts});}
+    if (op==='budgetRebuild') {this.monitorAgentSession=new this.monitorAgentSession.constructor(this);await this.monitorAgentSession.ready;return Response.json({counts:this.counts});}
+    if (op==='budgetReserveCorrection' && this.env.BUDGET_MEASURE) return Response.json(await reserveMonitorTrafficCorrection(this.env.DB,fields.serverId,
+      {requestId:'budget-correction',expectedOperationId:'0',rxGB:'0',txGB:'0'},[],fields.admin));
+    if (op==='budgetRefresh') {const status=await this._refreshMonitorCompat(true);return Response.json({status});}
+    if (op==='budgetDrain') {for(const serverId of fields.serverIds)await this.monitorAgentSession.run(serverId,async()=>{});return Response.json({counts:this.counts});}
     if (op==='tick') fixedTick=fields.value;
-    if (op==='advance') {clockOffset+=fields.ms;fixedTick=(fixedTick ?? runtimeTick())+fields.ms;}
+    if (op==='advance') {clockOffset+=fields.ms;if(budgetNow!==null)budgetNow+=fields.ms;fixedTick=(fixedTick ?? runtimeTick())+fields.ms;}
     if (op==='drain') await this.monitorAgentSession.run(fields.serverId || 'node-a',async()=>{});
     if (op==='fault') Object.assign(this.fault,fields);
     if (op==='release') this.fault.release?.();
     if (op==='config') await this._handleAgentConfigChanged(new Request('http://internal/agent-config-changed',{method:'POST',body:JSON.stringify({latencyTasksChanged:true})}));
     if (op==='rebuild') {this.monitorAgentSession=new this.monitorAgentSession.constructor(this);await this.monitorAgentSession.ready;}
+    if (op==='reconstruct') {Object.assign(this,new MetricsBroadcaster(this.state,this.env));this.monitorAgentSession.host=this;await this.monitorAgentSession.ready;}
+    if (op==='captureSocket') this.capturedSocket=this.state.getWebSockets().find(ws=>ws.deserializeAttachment()?.serverId===fields.serverId);
+    if (op==='staleCleanup') {this.webSocketClose(this.capturedSocket,1000,'old close');this.webSocketError(this.capturedSocket,new Error('old error'));await this.monitorAgentSession.run(fields.serverId,async()=>{});}
+    if (op==='setAlarm') await this.state.storage.setAlarm(fields.at);
+    if (op==='scheduleAlarm') await this._scheduleAgentWssHourAlarm();
     if (op==='alarm') {await this.state.storage.deleteAlarm();await this.alarm();}
     if (op==='removeAlarm') await this.state.storage.deleteAlarm();
     if (op==='resource') return super.fetch(new Request('http://internal/evaluate-resource-alerts',{method:'POST',body:JSON.stringify(fields)}));
@@ -175,8 +234,46 @@ export class TestMetricsBroadcaster extends MetricsBroadcaster {
       latest:[...this.latestReportUpdates.entries()],durable:[...await this.state.storage.list({prefix:'monitor-owner:'})]});
   }
 }
-export default {fetch(request,env,ctx) {
-  if(new URL(request.url).pathname==='/test/control') return env.METRICS_BROADCASTER.get(env.METRICS_BROADCASTER.idFromName('global')).fetch(request);
-  return worker.fetch(request,env,ctx);
+export default {async fetch(request,env,ctx) {
+  const path=new URL(request.url).pathname;
+  if(path==='/test/control') return env.METRICS_BROADCASTER.get(env.METRICS_BROADCASTER.idFromName('global')).fetch(request);
+  if(!env.BUDGET_MEASURE)return worker.fetch(request,env,ctx);
+  if(path==='/test/budget-worker-meter')return Response.json(workerCounts);
+  if(path==='/test/budget-worker-sql'){
+    const previous=workerSql;
+    workerSql=request.method==='POST'?[]:null;
+    return Response.json(previous);
+  }
+  if(path==='/test/budget-worker-clock'){
+    budgetNow=(await request.json()).now;
+    return Response.json({now:Date.now()});
+  }
+  if(path==='/test/budget-history-core'){
+    const {node,from,to}=await request.json();
+    try {
+      const result=await readMonitorTelemetry(budgetEnv(env).DB,node,{from,to,step:3600});
+      return Response.json({coverage:result.coverage,resourceHours:result.resourceBuckets.length});
+    } catch(error) {
+      return Response.json({name:error.name,message:error.message},{status:503});
+    }
+  }
+  if(path==='/test/budget-history-diagnosis'){
+    const {id,now}=await request.json();
+    try {
+      const result=await loadMonitorStandardHistory(budgetEnv(env).DB,id,new URLSearchParams('hours=720'),{now,accessDays:30});
+      return Response.json({coverage:result.coverage});
+    } catch(error) {
+      return Response.json({name:error.name,message:error.message,at:error.stack?.split('\\n')[1]?.trim()},{status:503});
+    }
+  }
+  if(path==='/test/budget-scheduled'){
+    const {cron}=await request.json(),jobs=[];
+    workerCounts.scheduled++;
+    await worker.scheduled({cron},budgetEnv(env),{waitUntil:job=>jobs.push(job)});
+    await Promise.all(jobs);
+    return Response.json(workerCounts);
+  }
+  workerCounts.requests++;
+  return worker.fetch(request,budgetEnv(env),ctx);
 }};
 `;

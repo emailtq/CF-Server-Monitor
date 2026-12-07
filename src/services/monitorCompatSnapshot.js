@@ -51,11 +51,13 @@ export async function loadMonitorCompatBaseline(db) {
   `).all();
   if (!success) throw new Error('Monitor node list unavailable');
   const serverIds = servers.map(server => server.id);
-  const [persisted, ids] = await Promise.all([
-    loadLatestPersisted(db, servers),
+  const [native, ids] = await Promise.all([
+    serverIds.length ? readMonitorLatest(db, serverIds) : new Map(),
     getMonitorCompatIds(db, serverIds)
   ]);
-  for(const [id,row] of await readMonitorLatest(db,serverIds))if(row)persisted.set(id,row);
+  // Native latest is authoritative when present; only fall back to metrics_history for legacy/unseeded/probe-only nodes.
+  const persisted = await loadLatestPersisted(db, servers.filter(server => !native.get(server.id)));
+  for (const [id, row] of native) if (row) persisted.set(id, row);
   return { servers, serverIds, persisted, ids };
 }
 

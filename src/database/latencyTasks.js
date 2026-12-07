@@ -49,6 +49,10 @@ export async function readLatencyTaskDocument(db) {
   return (await readDocument(db))?.document ?? null;
 }
 
+export async function readLatencyTaskSnapshot(db) {
+  return readDocument(db);
+}
+
 export async function loadLatencyTasks(db) {
   const row = await readDocument(db);
   return row ? reconcileLatencyTasks(db, row, 'reconcile') : null;
