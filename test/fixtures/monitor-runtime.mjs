@@ -190,7 +190,18 @@ export class TestMetricsBroadcaster extends MetricsBroadcaster {
     super(context,{...env,DB:db});this.fault=fault;this.counts=counts;this.testStorage=state.storage;
   }
   async fetch(request) {
-    if (new URL(request.url).pathname !== '/test/control') return super.fetch(request);
+    const path=new URL(request.url).pathname;
+    if (path==='/monitor-batch' && this.fault.pauseHttpBody) {
+      const reader=request.body.getReader(),fault=this.fault;
+      request=new Proxy(request,{get(target,key) {
+        if(key==='body')return {getReader:()=>({cancel:()=>reader.cancel(),async read() {
+          if(fault.pauseHttpBody){fault.pauseHttpBody=false;fault.paused=true;await new Promise(resolve=>fault.release=resolve);fault.paused=false;}
+          return reader.read();
+        }})};
+        return typeof target[key]==='function'?target[key].bind(target):target[key];
+      }});
+    }
+    if (path !== '/test/control') return super.fetch(request);
     const {op,...fields}=await request.json();
     if (op==='meter') return Response.json({counts:this.counts});
     if (op==='budgetNow') return Response.json({now:Date.now(),tick:performance.now()});
@@ -213,7 +224,7 @@ export class TestMetricsBroadcaster extends MetricsBroadcaster {
     if (op==='config') await this._handleAgentConfigChanged(new Request('http://internal/agent-config-changed',{method:'POST',body:JSON.stringify({latencyTasksChanged:true})}));
     if (op==='rebuild') {this.monitorAgentSession=new this.monitorAgentSession.constructor(this);await this.monitorAgentSession.ready;}
     if (op==='reconstruct') {Object.assign(this,new MetricsBroadcaster(this.state,this.env));this.monitorAgentSession.host=this;await this.monitorAgentSession.ready;}
-    if (op==='captureSocket') this.capturedSocket=this.state.getWebSockets().find(ws=>ws.deserializeAttachment()?.serverId===fields.serverId);
+    if (op==='captureSocket') this.capturedSocket=[...this.state.getWebSockets(),...this._getAgentReportWebSockets()].find(ws=>ws.deserializeAttachment()?.serverId===fields.serverId);
     if (op==='staleCleanup') {this.webSocketClose(this.capturedSocket,1000,'old close');this.webSocketError(this.capturedSocket,new Error('old error'));await this.monitorAgentSession.run(fields.serverId,async()=>{});}
     if (op==='setAlarm') await this.state.storage.setAlarm(fields.at);
     if (op==='scheduleAlarm') await this._scheduleAgentWssHourAlarm();

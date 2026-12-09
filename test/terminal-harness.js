@@ -100,7 +100,7 @@ export async function harness({apiSecret = 'test-report-secret', traceD1 = false
         if (new URL(request.url).pathname === '/test/report-panel-db-fail') {this.failPanelEvents=new URL(request.url).searchParams.get('enabled')!=='0';return new Response('OK');}
         if (new URL(request.url).pathname === '/test/report-panel-spool') return Response.json({count:(await this.state.storage.list({prefix:'panel-login:'})).size,flushing:this.flushingPanelLogins===true});
         if (new URL(request.url).pathname === '/test/report-alarm-missing') {this.missingReportStorage=new URL(request.url).searchParams.get('storage')==='1';this.missingReportSetAlarm=!this.missingReportStorage;return new Response('OK');}
-        if (new URL(request.url).pathname === '/test/report-alarm-fail') {this.failReportAlarm=true;return new Response('OK');}
+        if (new URL(request.url).pathname === '/test/report-alarm-fail') {await this.state.storage.deleteAlarm();this.failReportAlarm=true;return new Response('OK');}
         if (new URL(request.url).pathname === '/test/report-auth-delay') {this.delayAuthMs=Number(new URL(request.url).searchParams.get('advance'));return new Response('OK');}
         if (new URL(request.url).pathname === '/test/report-auth-fail') {this.failNodeAuth=new URL(request.url).searchParams.get('enabled')!=='0';return new Response('OK');}
         if (new URL(request.url).pathname === '/test/report-alarm') {await this.state.storage.deleteAlarm();await this.alarm();return new Response('OK');}

@@ -425,6 +425,23 @@ async function authority(db,principal) {
   if (row?.token_version !== principal.tokenVersion) error('monitor_authority_denied','Node authority unavailable');
 }
 
+async function receiptAck(receipt,paramsRaw) {
+  if (await monitorReceiptText(receipt.params) !== paramsRaw) error('monitor_receipt_conflict','Batch receipt conflict');
+  return JSON.parse(receipt.ack);
+}
+
+/** A committed receipt is readable after protocol takeover, without admitting another write owner. */
+export async function readMonitorBatchReceipt(db,principal,batch) {
+  if (!isValidMonitorPrincipal(principal)) error('monitor_authority_denied','Node authority unavailable');
+  await authority(db,principal);
+  const {params,paramsRaw}=parseMonitorBatch(batch);
+  const receipt=await db.prepare('SELECT params,ack FROM monitor_telemetry_receipts WHERE server_id=? AND token_version=? AND stream=? AND sequence=?')
+    .bind(principal.serverId,principal.tokenVersion,params.stream,params.sequence).first();
+  const ack=receipt ? await receiptAck(receipt,paramsRaw) : null;
+  await authority(db,principal);
+  return ack;
+}
+
 /** Call directly INSIDE the existing session.run owner interval, never nest another run. */
 export async function recordMonitorBatch(env,principal,session,batch) {
   const {params,paramsRaw} = parseMonitorBatch(typeof batch === 'string' ? batch : batch?.raw);
@@ -438,11 +455,11 @@ export async function recordMonitorBatch(env,principal,session,batch) {
   if (!lookup.success || !node.success) throw new Error('Monitor telemetry lookup failed');
   const receipt = lookup.results[0], current = node.results[0];
   if (receipt) {
-    if (await monitorReceiptText(receipt.params) !== paramsRaw) error('monitor_receipt_conflict','Batch receipt conflict');
+    const ack=await receiptAck(receipt,paramsRaw);
     await guard(principal,session);
     await authority(db,principal);
     await guard(principal,session);
-    return JSON.parse(receipt.ack);
+    return ack;
   }
   if (current && (current.token_version > tokenVersion || current.generation > session.generation)) error('monitor_authority_denied','Node authority unavailable');
   const sameStream = current && current.token_version === tokenVersion && current.active_stream === params.stream;

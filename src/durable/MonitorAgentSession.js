@@ -8,7 +8,7 @@ import { loadSiteSettings } from '../utils/settings.js';
 import { normalizeTrafficLimitGb } from '../utils/traffic.js';
 import { clearLatestReportUpdate } from '../utils/latestReportCache.js';
 import { parseAgentRpc, serializeAgentRpc, agentRpcErrorResponse, negotiateMonitorCapabilities } from '../shared/monitorAgentProtocol.js';
-import { ensureMonitorTelemetrySchema, recordMonitorBatch, recordMonitorStandard, recordMonitorLive, markMonitorLegacy, projectMonitorLatest, readMonitorLatest,
+import { ensureMonitorTelemetrySchema, recordMonitorBatch, readMonitorBatchReceipt, recordMonitorStandard, recordMonitorLive, markMonitorLegacy, projectMonitorLatest, readMonitorLatest,
   readMonitorCorrection, recordMonitorCorrectionPrepared, cancelMonitorTrafficCorrection } from '../database/monitorTelemetry.js';
 import { readMonitorReporting } from '../services/monitorReporting.js';
 import { acceptSshEvents, scheduleLoginDelivery } from '../services/loginEvents.js';
@@ -629,7 +629,7 @@ export class MonitorAgentSession {
     if(!principal) return unavailable('node_token_invalid',401);
     await this.ready;
     const admission=this.owners.get(principal.serverId);
-    if(admission?.source !== 'monitor' || admission.tokenVersion !== principal.tokenVersion || !admission.capabilities?.some(c=>c.method === 'cf.report.batch')) return unavailable('monitor_fallback_unavailable',409);
+    if(!admission?.nativeTakenOver) return unavailable('monitor_fallback_unavailable',409);
     let raw,rpc;
     try {
       // Read bounded original bytes; never stringify params or trust Content-Length alone.
@@ -640,8 +640,17 @@ export class MonitorAgentSession {
       raw=new TextDecoder('utf-8',{fatal:true}).decode(bytes);
       return await this.run(principal.serverId,async()=>{
         const owner=this.owners.get(principal.serverId);
-        if (owner?.generation !== admission.generation || owner.tokenVersion !== admission.tokenVersion) return unavailable('monitor_session_replaced',409);
-        if(owner?.source !== 'monitor' || owner.tokenVersion !== principal.tokenVersion || !owner.capabilities?.some(c=>c.method === 'cf.report.batch')) return unavailable('monitor_fallback_unavailable',409);
+        let denied=null;
+        if (owner?.generation !== admission.generation || owner.tokenVersion !== admission.tokenVersion) denied='monitor_session_replaced';
+        else if(owner?.source !== 'monitor' || owner.tokenVersion !== principal.tokenVersion || !owner.capabilities?.some(c=>c.method === 'cf.report.batch')) denied='monitor_fallback_unavailable';
+        if (denied) {
+          rpc=parseAgentRpc(raw,{implemented:IMPLEMENTED,negotiated:IMPLEMENTED});
+          if(rpc.method !== 'cf.report.batch') return unavailable('monitor_invalid_batch',400);
+          if(!await this.readAuthority(principal)) return unavailable('node_token_invalid',401);
+          const ack=await readMonitorBatchReceipt(this.host.env.DB,principal,raw);
+          if(!await this.readAuthority(principal)) return unavailable('node_token_invalid',401);
+          return ack ? Response.json({jsonrpc:'2.0',id:rpc.id,result:ack},{headers:{'Cache-Control':'no-store'}}) : unavailable(denied,409);
+        }
         rpc=parseAgentRpc(raw,{implemented:IMPLEMENTED,negotiated:owner.capabilities});
         if(rpc.method !== 'cf.report.batch') return unavailable('monitor_invalid_batch',400);
         const input=this.inputs.get(principal.serverId);if(input)delete input.liveCheckpoint;

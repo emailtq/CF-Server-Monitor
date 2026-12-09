@@ -52,7 +52,7 @@ test('terminal disable changes only its epoch; explicit reset increments both ep
   await db.prepare("INSERT INTO servers (id) VALUES ('epochs')").run();
   const initial = await credentials.ensureNodeToken(db, 'epochs', secret, 1000);
   await db.prepare("UPDATE terminal_nodes SET enabled = 1 WHERE server_id = 'epochs'").run();
-  assert.deepEqual(await terminal.verifyTerminalNodeToken(db, 'epochs', initial.token), {serverId:'epochs', version:1});
+  assert.deepEqual(await terminal.verifyTerminalNodeToken(db, 'epochs', initial.token), {serverId:'epochs', tokenVersion:1, version:1});
   const before = await db.prepare("SELECT * FROM terminal_nodes WHERE server_id = 'epochs'").first();
   await terminal.revokeTerminalNode(db, 'epochs', 2000);
   const disabled = await credentials.readNodeToken(db, 'epochs', secret);
@@ -74,7 +74,7 @@ test('terminal disable changes only its epoch; explicit reset increments both ep
   assert.equal(enabledReset.enabled, true);
   assert.equal(enabledReset.version, 4);
   assert.equal(enabledReset.tokenVersion, 3);
-  assert.deepEqual(await terminal.verifyTerminalNodeToken(db, 'epochs', enabledReset.token), {serverId:'epochs', version:4});
+  assert.deepEqual(await terminal.verifyTerminalNodeToken(db, 'epochs', enabledReset.token), {serverId:'epochs', tokenVersion:3, version:4});
 });
 
 test('hash-only, wrong-key and tampered reads require explicit reset without altering authority', async () => {
